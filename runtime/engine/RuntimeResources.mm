@@ -854,9 +854,17 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   // the ledger grows into: the engine's plan holds them all the same
   // (ModelMemoryFootprint::hostHeldBackBytes).
   uint64_t hostHeldBackBytes = 0;
-  // The pages of a prefill group's rows (model::kPrefillGroupChunks chunks).
-  constexpr uint32_t groupPages =
-      model::kPrefillGroupChunks * model::ExecutionLimits::prefillTokenBudget / kv::kPageTokens;
+  // On <= 24 GiB unified-memory Macs running a large streamed MoE model
+  // (> 4 GiB of routed experts), reclaim ~750 MiB of staging, prefill carry,
+  // and PLE cache headroom for resident MoE expert slots: each GiB of expert
+  // cache cuts decode SSD reads by ~19%.
+  const bool tightHostMemory = device.physicalMemoryBytes <= (24ULL << 30);
+  bool compactStreaming = false;
+  uint32_t expertCycleRows = 0;
+  uint32_t prefillGroupChunks = model::kPrefillGroupChunks;
+  // The pages of a prefill group's rows.
+  uint32_t groupPages =
+      prefillGroupChunks * model::ExecutionLimits::prefillTokenBudget / kv::kPageTokens;
   // The plan with the parts set as `experts` and `table`, `stagingBytes` set
   // aside for the disk tier's state staging and `aneFfnBytes` for the
   // prefill FFN's Neural Engine split.
@@ -875,7 +883,9 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
          .relaunchContextTokens = config.relaunchContext,
          .experts = {streamable.expertBytes, streamable.expertMinimumBytes, experts},
          .table = {streamable.tableBytes, streamable.tableMinimumBytes, table},
-         .tableShareBytes = streamable.tableShareBytes,
+         .tableShareBytes = (compactStreaming && streamable.expertBytes && streamable.tableShareBytes > (64ULL << 20))
+                                ? std::max(streamable.tableMinimumBytes, 64ULL << 20)
+                                : streamable.tableShareBytes,
          .hotCacheBytes = config.sparseKvMemory,
          .sparseKv = config.model.capabilities.sparseKv,
          .tierWritable = stagingBytes && kvFileOpen,
@@ -931,7 +941,9 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
       for (const bool table : {false, true}) {
         const uint64_t tableRowBytes = table ? streamable.tableRowBytes : 0;
         for (const bool experts : {false, true}) {
-          model::StreamedParts parts{.experts = experts && streamable.expertBytes, .tableRowBytes = tableRowBytes};
+          model::StreamedParts parts{.experts = experts && streamable.expertBytes,
+                                     .tableRowBytes = tableRowBytes,
+                                     .prefillGroupChunks = (experts && streamable.expertBytes) ? prefillGroupChunks : 0u};
           arenaBytes[experts][table] = arenas(parts);
           parts.kv = true;
           if (kvMaySpill) spillArenaBytes[experts][table] = arenas(parts);
@@ -952,7 +964,9 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                                    .expertFloorBytes = plan.expertFloorBytes,
                                    .expertFloorShare = plan.expertFloorShare,
                                    .readers = readers,
-                                   .weights = config.weights};
+                                   .weights = config.weights,
+                                   .expertCycleRows = plan.expertBytes ? expertCycleRows : 0u,
+                                   .prefillGroupChunks = plan.expertBytes ? prefillGroupChunks : 0u};
   };
   model::ModelLoadOptions loadOptions;
   // The room the stores' plan leaves cached states beside the K/V.
@@ -964,6 +978,17 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                                           {.streamExperts = true,
                                            .streamTable = config.pleMemory.mode != StreamedSetting::Mode::Off,
                                            .weights = config.weights});
+    if (tightHostMemory && streamable.expertBytes > (4ULL << 30)) {
+      compactStreaming = true;
+      expertCycleRows = 16u;
+      prefillGroupChunks = 2u;
+      groupPages = prefillGroupChunks * model::ExecutionLimits::prefillTokenBudget / kv::kPageTokens;
+      streamable = model::streamableWeights(config.modelRoot, config.model,
+                                            {.streamExperts = true,
+                                             .streamTable = config.pleMemory.mode != StreamedSetting::Mode::Off,
+                                             .weights = config.weights},
+                                            expertCycleRows);
+    }
     if (!streamable.tableRefusal.empty()) {
       if (config.pleMemory.mode == StreamedSetting::Mode::Size)
         throw RuntimeResourcesError(RuntimeResourceStage::Configuration,

@@ -454,6 +454,11 @@ inline constexpr uint32_t kApple9PrefillDecodeTileRows = GGUF_STAGED_ROWS;
 // to 1.4x as long; 12-core M6), so no one row count holds there.
 inline constexpr uint32_t kApple10PrefillDecodeTileRows = GGUF_ROW_GROUP_ROWS;
 
+// On a 20-core M4 Pro (Apple9), splitting past 4 threadgroups/core on K=2048
+// (6144x2048, 10240x2048) adds split-reduce overhead when DRAM is already
+// saturated, and 2048x2048 runs faster at S2 (3.2 tg/core) than S4.
+inline constexpr SplitTier kApple9ProRegisterTiers[] = {{2, 256}, {4, 1024}, {3, 512, 16}};
+
 inline constexpr ProjectionCalibration kApple9Projection{
     .columnSplits = kColumnLaw,
     .registerSplits = TierLaw{kRegisterTiers},
@@ -470,6 +475,15 @@ inline constexpr ProjectionCalibration kApple9Projection{
     .prefillDecodeTileRows = kApple9PrefillDecodeTileRows,
     .prefillInt8 = false,
 };
+// Apple9 Pro (16-20 cores, M3 Pro / M4 Pro): avoid unnecessary K splits on
+// medium-wide Q8_0 projections and enable the 32-column narrow prefill tile
+// when 64-column grids leave cores under-occupied (< 2 threadgroups per core).
+inline constexpr ProjectionCalibration kApple9ProProjection = [] {
+  ProjectionCalibration row = kApple9Projection;
+  row.registerSplits = TierLaw{kApple9ProRegisterTiers};
+  row.narrowPrefillWaves = 2;
+  return row;
+}();
 inline constexpr ProjectionCalibration kApple10Projection{
     .columnSplits = kColumnLaw,
     .registerSplits = TierLaw{kApple10RegisterTiers},
@@ -780,8 +794,9 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
             : cores >= kApple10LargeGpuCores ? kApple10LargeProjection
                                               : kApple10Projection,
             kApple10FloatTile, kApple10DenseTile, attention, moe, kApple10Draft, device.memoryBytesPerSecond};
-  return {cores, kApple9Projection, kApple9FloatTile, kApple9DenseTile, attention, moe, kApple10Draft,
-          device.memoryBytesPerSecond};
+  const bool apple9Pro = cores >= 16 && cores <= 20;
+  return {cores, apple9Pro ? kApple9ProProjection : kApple9Projection, kApple9FloatTile, kApple9DenseTile, attention,
+          moe, kApple10Draft, device.memoryBytesPerSecond};
 }
 
 } // namespace splash::ops

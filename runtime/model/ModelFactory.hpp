@@ -58,6 +58,8 @@ struct ModelLoadOptions final {
   double expertFloorShare = kExpertFloorShare;
   std::shared_ptr<SsdReaders> readers;
   gguf::Float16Weights weights = gguf::Float16Weights::Published;
+  uint32_t expertCycleRows = 0;
+  uint32_t prefillGroupChunks = 0;
 };
 
 struct LoadedModel final {
@@ -229,6 +231,7 @@ struct StreamedParts final {
   bool experts = false;
   uint64_t tableRowBytes = 0;
   bool kv = false;
+  uint32_t prefillGroupChunks = 0;
 
   [[nodiscard]] static StreamedParts loaded(const LoadedModel &model, bool kv = false) noexcept;
 };

@@ -824,8 +824,8 @@ struct Runtime::Impl {
     if (geometry.target.ffnKind == QwenFfnKind::SparseMoe)
       moe.emplace(geometry.target.moeShape(), geometry.target.moeRouterFormat);
     mostStepRows = geometry.target.stepRows();
-    if (model.expertStore())
-      mostStepRows = std::min(mostStepRows, ExpertStore::cycleRows());
+    if (const ExpertStore *store = model.expertStore())
+      mostStepRows = std::min(mostStepRows, store->storeCycleRows());
     const ops::DecodeRowKernels rowKernels = std::visit([](const auto &layout) {
       return ops::DecodeRowKernels{.messageGates = layout.messageGates(),
                                    .blockResidualMixes = layout.blockResidualMixes(),

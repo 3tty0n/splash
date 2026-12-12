@@ -46,6 +46,7 @@ struct StreamableWeights final {
 // stream as parts of their own: one it does not is among the images that
 // load. Its 16-bit projections take the planes streams.weights gives them.
 [[nodiscard]] StreamableWeights streamableWeights(const std::filesystem::path &root,
-                                                  const ModelDescriptor &descriptor, gguf::PlanOptions streams);
+                                                  const ModelDescriptor &descriptor, gguf::PlanOptions streams,
+                                                  uint32_t expertCycleRows = 0);
 
 } // namespace splash::model

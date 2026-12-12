@@ -152,6 +152,10 @@ struct ExpertStoreOptions final {
   // size needs larger ones to fit the expert kernels' table
   // (streamedExpertChunkLayout).
   uint64_t elasticChunkBytes = kExpertElasticChunkBytes;
+  // Rows staged in one decode round (0 = default ExpertStore::cycleRows()).
+  uint32_t cycleRows = 0;
+  // Prefill group chunks paired with this store (0 = default kPrefillGroupChunks).
+  uint32_t prefillGroupChunks = 0;
 };
 
 class ExpertStore final : public ops::MoeExpertStream, public WeightMemory {
@@ -172,9 +176,12 @@ public:
   ExpertStore(const ExpertStore &) = delete;
   ExpertStore &operator=(const ExpertStore &) = delete;
 
-  // The most rows a decode step routes in one round of loads: a step of more
+  // The default rows a decode step routes in one round of loads: a step of more
   // rows stages its experts in a second round.
   [[nodiscard]] static uint32_t cycleRows() noexcept;
+  // This store's configured cycle rows and prefill group chunks.
+  [[nodiscard]] uint32_t storeCycleRows() const noexcept;
+  [[nodiscard]] uint32_t prefillGroupChunks() const noexcept;
 
   // Block `block`'s routed segments (the format and size of its size's
   // slots), chunks and slot table, which `weights` reads them through, and,
@@ -224,12 +231,14 @@ public:
   [[nodiscard]] metal::AllocationResult growTowardCap(const metal::AllocationAdmission &admit);
   // The bytes a store of these blocks allocates besides its chunks: its
   // staging, slot tables, jobs and a cycle's load's prediction buffers.
-  [[nodiscard]] static uint64_t fixedBytes(const StreamedBlocks &blocks, ops::MoeShape shape);
+  [[nodiscard]] static uint64_t fixedBytes(const StreamedBlocks &blocks, ops::MoeShape shape,
+                                           uint32_t cycleRows = 0);
   // The smallest store of these blocks (ExpertStoreOptions::memoryBytes and
   // floorBytes), which the constructor refuses a byte less than: its fixed
   // bytes, a block's experts of each streamed size and every expert of a
   // size of one block.
-  [[nodiscard]] static uint64_t minimumBytes(const StreamedBlocks &blocks, ops::MoeShape shape);
+  [[nodiscard]] static uint64_t minimumBytes(const StreamedBlocks &blocks, ops::MoeShape shape,
+                                             uint32_t cycleRows = 0);
 
 private:
   struct Impl;
