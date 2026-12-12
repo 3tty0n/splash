@@ -182,10 +182,16 @@ std::array<uint64_t, prefillTensorCount> prefillTensorBytes(const RuntimeGeometr
 
 uint64_t prefillArenaBytes(const RuntimeGeometry &geometry,
                           const ops::ExecutionPlans &operators) {
-  uint64_t bytes = TargetArena::bytes(geometry.target, prefillTargetRows(geometry, operators));
-  for (uint64_t value : prefillTensorBytes(geometry, operators)) {
-    bytes = checkedAdd(bytes, alignUp(value), "prefill arena");
-  }
+  const TargetArenaLayout targetLayout = targetArenaLayout(geometry.target, prefillTargetRows(geometry, operators));
+  const auto sizes = prefillTensorBytes(geometry, operators);
+  uint64_t draftCursor = targetLayout.carried;
+  for (uint32_t index = 0; index < sizes.size(); ++index)
+    if (prefillDraftContextTensor(static_cast<PrefillTensor>(index)))
+      draftCursor = checkedAdd(draftCursor, alignUp(sizes[index]), "prefill arena");
+  uint64_t bytes = std::max(targetLayout.bytes, draftCursor);
+  for (uint32_t index = 0; index < sizes.size(); ++index)
+    if (!prefillDraftContextTensor(static_cast<PrefillTensor>(index)))
+      bytes = checkedAdd(bytes, alignUp(sizes[index]), "prefill arena");
   return bytes;
 }
 

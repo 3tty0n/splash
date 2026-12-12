@@ -1010,9 +1010,26 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     // state, the KV runway, the streamed stores at their smallest or at the
     // size --expert-memory or --ple-memory sets, the floors of KV on the SSD
     // cache and any SSD cache state staging.
-    const StreamedMemoryResult planned = storesPlan();
+    StreamedMemoryResult planned = storesPlan();
     if (!planned.plan)
       throw planRefusal(planned, config.maximumMemoryBytes, hardBudgetBytes, streamable, config.model, lanes);
+    // On <= 24 GiB Macs streaming large MoE models, memory already caps serving
+    // to 1 concurrent request; sizing decode arenas for 1 lane when --max-concurrent-requests
+    // was not explicitly set reclaims ~220 MiB for resident expert slots and skips
+    // warming unreachable multi-lane batches.
+    if (compactStreaming && !config.lanesExplicit && lanes > 1 && planned.plan->expertBytes) {
+      lanes = 1;
+      planArenas(plannedTarget);
+      StreamedMemoryResult singleLane = storesPlan();
+      if (singleLane.plan) {
+        planned = std::move(singleLane);
+        logLine("Compact streaming on tight host memory runs 1 lane (reclaiming decode arenas for resident experts; "
+                "pass --max-concurrent-requests to override).");
+      } else {
+        lanes = config.lanes;
+        planArenas(plannedTarget);
+      }
+    }
     loadOptions = storesOf(*planned.plan);
     cachedStatesBytes = planned.plan->cachedStatesBytes;
     // Fail before loading the model when the machine has no headroom at

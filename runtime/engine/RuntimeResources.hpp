@@ -178,6 +178,7 @@ struct RuntimeResourcesConfig {
   model::VerifyRows verifyRows = model::VerifyRows::Auto;
   // --max-concurrent-requests: the lanes the runtime runs and plans for.
   uint32_t lanes = model::ExecutionLimits::defaultLanes;
+  bool lanesExplicit = false;
   // --activations: whether the plans may round activations to int8 where
   // an int8-activation path takes them (ops::Int8Activations), for the
   // engine's life; none, not given, is ModelDescriptor::activations.

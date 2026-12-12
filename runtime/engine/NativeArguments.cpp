@@ -213,6 +213,7 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       if (!parsePositive(value, result.lanes) || result.lanes > model::ExecutionLimits::maximumBatchWidth)
         throw UsageError("--max-concurrent-requests requires an integer in [1, " +
                          std::to_string(model::ExecutionLimits::maximumBatchWidth) + "]");
+      result.lanesExplicit = true;
     } else if (option == "--relaunch-context") {
       relaunchContext = value;
     } else if (option == "--loop-adapter") {

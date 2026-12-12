@@ -23,6 +23,10 @@ constexpr uint32_t kChunkRows = ExecutionLimits::prefillTokenBudget;
 // rows at the native window (prefillScoreRows); a verify scores every lane's
 // rows at once.
 constexpr uint32_t kPrefillScoreRows = 256;
+// Cap QSA prefill score batch scratch at 32 MiB so 1M-context models (1 MiB/row)
+// do not reserve 256 MiB for a transient batch buffer (32 rows/batch on 1M
+// still launches 32 select threadgroups and hundreds of score threadgroups).
+constexpr uint64_t kPrefillScoreBytes = 32ULL << 20;
 constexpr uint32_t kIndexWidth = BLOCK_INDEXER_HEADS * BLOCK_INDEXER_DIMENSION;
 
 template <class T> constexpr uint64_t bytesFor(uint64_t elements) noexcept { return elements * sizeof(T); }
@@ -62,7 +66,8 @@ uint32_t scoreStride(const QwenTargetGeometry &g) { return maskWords(g) * 32; }
 // scores take the native window's kPrefillScoreRows rows' scratch, in whole
 // tiles of the score kernel, fewer at a window YaRN stretches.
 uint32_t prefillScoreRows(const QwenTargetGeometry &g) {
-  const uint64_t nativeScores = uint64_t{kPrefillScoreRows} * maskWords(g.nativeContextTokens) * 32;
+  const uint64_t nativeScores = std::min<uint64_t>(uint64_t{kPrefillScoreRows} * maskWords(g.nativeContextTokens) * 32,
+                                                   kPrefillScoreBytes / sizeof(float));
   const uint32_t fitted =
       static_cast<uint32_t>(nativeScores / scoreStride(g) / BLOCK_INDEXER_SCORE_ROWS * BLOCK_INDEXER_SCORE_ROWS);
   return std::min(kPrefillScoreRows, std::max<uint32_t>(BLOCK_INDEXER_SCORE_ROWS, fitted));
@@ -95,7 +100,8 @@ struct Tensor final {
   uint64_t fixedBytes;
   bool carried;
   // Prefill lifetime overlay group: 0 = persistent/shared, 1 = PLE-only
-  // (layer 1 before mixer), 2 = QSA-only (full-attention layers, never layer 1).
+  // (layer 1 before mixer), 2 = QSA-only (full-attention layers, never layer 1),
+  // 3 = HyperConnection/loop-only (never live during PLE or QSA).
   uint8_t overlay = 0;
 };
 
@@ -115,8 +121,8 @@ std::vector<Tensor> tensors(const QwenTargetGeometry &g, uint64_t pleRowBytes, b
   const uint32_t scoreRows = decode ? g.stepRows() : prefillScoreRows(g);
   std::vector<Tensor> result{
       {&Qwen4Scratch::streams, bytesFor<float>(g.streamWidth()), 0, true},
-      {&Qwen4Scratch::normalized, bytesFor<uint16_t>(g.streamWidth()), 0, false},
-      {&Qwen4Scratch::low, bytesFor<uint16_t>(g.hyperRank), 0, false},
+      {&Qwen4Scratch::normalized, bytesFor<uint16_t>(g.streamWidth()), 0, false, decode ? uint8_t{0} : uint8_t{3}},
+      {&Qwen4Scratch::low, bytesFor<uint16_t>(g.hyperRank), 0, false, decode ? uint8_t{0} : uint8_t{3}},
       {&Qwen4Scratch::gate, bytesFor<uint16_t>(g.streamWidth()), 0, false},
       {&Qwen4Scratch::weights, bytesFor<float>(g.hyperConnections), 0, true},
       {&Qwen4Scratch::branch, bytesFor<uint16_t>(g.hiddenSize), 0, false},
@@ -177,14 +183,14 @@ struct Layout final {
 
 Layout layout(const QwenTargetGeometry &g, uint64_t pleRowBytes, uint32_t chunks, bool looped) {
   Layout result;
-  uint64_t base = 0, group1 = 0, group2 = 0;
+  uint64_t base = 0;
+  std::array<uint64_t, 4> groups{};
   for (const Tensor &tensor : tensors(g, pleRowBytes, false, looped)) {
     const uint64_t sz = alignUp(bytesOf(tensor, kChunkRows)) * (tensor.carried ? chunks : 1);
-    if (tensor.overlay == 1) group1 += sz;
-    else if (tensor.overlay == 2) group2 += sz;
+    if (tensor.overlay) groups[tensor.overlay] += sz;
     else base += sz;
   }
-  result.prefillBlocks = base + std::max(group1, group2);
+  result.prefillBlocks = base + std::max({groups[1], groups[2], groups[3]});
   result.prefillBytes = result.prefillBlocks + alignUp(chunkBlockBytes(g)) * chunks;
   for (const Tensor &tensor : tensors(g, pleRowBytes, true, looped)) result.decodeBlocks += alignUp(bytesOf(tensor, decodeStorageRows(g.lanes)));
   result.decodePrior = result.decodeBlocks + alignUp(g.lanes * kLaneBlockBytes);
@@ -237,14 +243,12 @@ Qwen4Steps::Qwen4Steps(const Qwen4ExpWeights &weights, const QwenTargetGeometry 
       base += alignUp(bytesOf(tensor, kChunkRows)) * (tensor.carried ? prefillChunks_ : 1);
     }
   }
-  uint64_t cursor1 = base, cursor2 = base;
+  std::array<uint64_t, 4> cursors{base, base, base, base};
   for (const Tensor &tensor : prefillList) {
-    if (tensor.overlay == 1) {
-      prefillTensors_.push_back({tensor.field, tensor.rowBytes, tensor.fixedBytes, tensor.carried, cursor1});
-      cursor1 += alignUp(bytesOf(tensor, kChunkRows));
-    } else if (tensor.overlay == 2) {
-      prefillTensors_.push_back({tensor.field, tensor.rowBytes, tensor.fixedBytes, tensor.carried, cursor2});
-      cursor2 += alignUp(bytesOf(tensor, kChunkRows));
+    if (tensor.overlay) {
+      prefillTensors_.push_back({tensor.field, tensor.rowBytes, tensor.fixedBytes, tensor.carried,
+                                 cursors[tensor.overlay]});
+      cursors[tensor.overlay] += alignUp(bytesOf(tensor, kChunkRows));
     }
   }
   uint64_t cursor = 0;

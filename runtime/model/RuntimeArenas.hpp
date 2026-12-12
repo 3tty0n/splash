@@ -396,6 +396,7 @@ static_assert([] {
 struct TargetArenaLayout final {
   std::array<uint64_t, targetTensorCount> sizes{};
   std::array<uint64_t, targetTensorCount> offsets{};
+  uint64_t carried = 0;
   uint64_t bytes = 0;
 };
 
@@ -421,6 +422,7 @@ struct TargetArenaLayout final {
     cursor = checkedAdd(cursor, alignUp(layout.sizes[index]), "target arena");
     total = std::max(total, cursor);
   }
+  layout.carried = carried;
   layout.bytes = total;
   return layout;
 }
@@ -544,6 +546,19 @@ constexpr uint32_t prefillTensorCount =
   }
 }
 
+// Draft context prefill tensors only run in addDraftContext after all target
+// layers finish, so they safely overlay TargetArena's transient phase region.
+[[nodiscard]] constexpr bool prefillDraftContextTensor(PrefillTensor tensor) noexcept {
+  switch (tensor) {
+  case PrefillTensor::ContextProjected:
+  case PrefillTensor::ContextHidden:
+  case PrefillTensor::ContextKv:
+    return true;
+  default:
+    return false;
+  }
+}
+
 // The target step tensors' shape of a runtime's prompt commands: its
 // prefill group's chunks of kPrefillRows rows.
 [[nodiscard]] TargetRows prefillTargetRows(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators);
@@ -569,8 +584,16 @@ public:
         base_(backend.allocateBuffer(bytes_, metal::BufferStorage::Shared, "qwen-shared-prefill")),
         target_(backend, base_, 0, geometry.target, prefillTargetRows(geometry, operators)) {
     const auto sizes = prefillTensorBytes(geometry, operators);
-    uint64_t cursor = TargetArena::bytes(geometry.target, target_.shape());
+    const TargetArenaLayout targetLayout = targetArenaLayout(geometry.target, target_.shape());
+    uint64_t draftCursor = targetLayout.carried;
     for (uint32_t index = 0; index < sizes.size(); ++index) {
+      if (!prefillDraftContextTensor(static_cast<PrefillTensor>(index))) continue;
+      if (sizes[index]) tensors_[index] = backend.view(base_, draftCursor, sizes[index]);
+      draftCursor += alignUp(sizes[index]);
+    }
+    uint64_t cursor = std::max(targetLayout.bytes, draftCursor);
+    for (uint32_t index = 0; index < sizes.size(); ++index) {
+      if (prefillDraftContextTensor(static_cast<PrefillTensor>(index))) continue;
       if (sizes[index]) {
         tensors_[index] = backend.view(base_, cursor, sizes[index]);
         if (chunks_ > 1 && prefillGroupTensor(static_cast<PrefillTensor>(index)))

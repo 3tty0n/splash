@@ -243,6 +243,7 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   config.resources.kvSpillAlways = arguments.kvSpillAlways;
   config.resources.verifyRows = arguments.verifyRows;
   config.resources.lanes = arguments.lanes;
+  config.resources.lanesExplicit = arguments.lanesExplicit;
   config.resources.int8Activations = arguments.int8Activations;
   config.resources.weights = arguments.weights;
   config.nativeLoop.engine.maxContext = arguments.maxContext;

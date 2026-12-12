@@ -96,6 +96,7 @@ struct NativeArguments final {
   // --max-concurrent-requests REQUESTS: the lanes the runtime runs, 1 to
   // ExecutionLimits::maximumBatchWidth (RuntimeResourcesConfig::lanes).
   uint32_t lanes = model::ExecutionLimits::defaultLanes;
+  bool lanesExplicit = false;
   // --activations auto|bf16: whether activations may round to int8 where
   // an int8-activation path takes them; none where it is not given
   // (RuntimeResourcesConfig::int8Activations).

@@ -795,6 +795,7 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
                                               : kApple10Projection,
             kApple10FloatTile, kApple10DenseTile, attention, moe, kApple10Draft, device.memoryBytesPerSecond};
   const bool apple9Pro = cores >= 16 && cores <= 20;
+  if (apple9Pro) moe.partitions = kApple10ProMoePartitions;
   return {cores, apple9Pro ? kApple9ProProjection : kApple9Projection, kApple9FloatTile, kApple9DenseTile, attention,
           moe, kApple10Draft, device.memoryBytesPerSecond};
 }
