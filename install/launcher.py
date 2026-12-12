@@ -155,7 +155,9 @@ def _request_json(path, timeout=2, *, port=serve_options.DEFAULT_PORT):
 
 
 def _ensure_runtime():
-    if not paths.PACKAGED:
+    if not paths.PACKAGED and not (
+        os.environ.get("SPLASH_SKIP_BUILD") == "1" and paths.BINARY.is_file()
+    ):
         # Serialize builds across ports; make keeps the lock if the launcher exits.
         with (RUNTIME_DIR / "build.lock").open("a+") as lock:
             try:

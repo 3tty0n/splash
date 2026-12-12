@@ -38,5 +38,9 @@ RUNTIME = _SUPPORT / "runtime" if PACKAGED else ROOT / "build/runtime"
 # source checkout's too, so that one can tell another's that went
 # (hub.release). SPLASH_DATA_DIR never moves it.
 PIN_OWNERS = _SUPPORT / "pin-owners"
-PYTHON = ROOT / ("python/bin/python3" if PACKAGED else ".venv/bin/python")
+PYTHON = (
+    Path(os.environ["SPLASH_PYTHON"])
+    if os.environ.get("SPLASH_PYTHON")
+    else ROOT / ("python/bin/python3" if PACKAGED else ".venv/bin/python")
+)
 BINARY = ROOT / ("engine/splash" if PACKAGED else "build/splash")
