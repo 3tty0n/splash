@@ -152,6 +152,10 @@ struct ExpertStoreOptions final {
   // size needs larger ones to fit the expert kernels' table
   // (streamedExpertChunkLayout).
   uint64_t elasticChunkBytes = kExpertElasticChunkBytes;
+  // Cap bytes backed by releasable external memory (e.g. PrefillArena or idle
+  // KV-spill readers) that stay inactive until borrowBudget() lends them and
+  // shrink back on returnBudget().
+  uint64_t deferredCapBytes = 0;
 };
 
 class ExpertStore final : public ops::MoeExpertStream, public WeightMemory {
@@ -175,6 +179,14 @@ public:
   // The most rows a decode step routes in one round of loads: a step of more
   // rows stages its experts in a second round.
   [[nodiscard]] static uint32_t cycleRows() noexcept;
+  [[nodiscard]] uint64_t deferredCapBytes() const noexcept;
+  // Lends up to `bytes` of externally released/idle Metal memory (e.g.
+  // PrefillArena or idle KV spill cache) to this store's active cap and grows
+  // elastic chunks immediately (strictly bounded by `bytes`).
+  uint64_t borrowBudget(uint64_t bytes, std::string_view source = "idle prefill arena");
+  // Returns `bytes` of borrowed budget, shrinking elastic chunks above the
+  // lowered active cap before the lender restores its Metal memory.
+  void returnBudget(uint64_t bytes);
 
   // Block `block`'s routed segments (the format and size of its size's
   // slots), chunks and slot table, which `weights` reads them through, and,

@@ -67,6 +67,12 @@ struct StreamedMemoryInputs final {
   // The runtime's lanes, whose floors the hot block cache holds at most and
   // whose states the SSD cache's room holds beside active KV.
   uint32_t lanes = model::ExecutionLimits::defaultLanes;
+  // Enable zero-sum deferred elastic sharing of idle prefill buffers and
+  // idle KV-spill reader memory on single-lane streamed plans.
+  bool elasticIdleSharing = false;
+  // Releasable PrefillArena bytes that decode steps temporarily lend to the
+  // expert store's elastic cap (zero-sum swap with PrefillArena::release()).
+  uint64_t elasticPrefillShareBytes = 0;
 };
 
 // The stores the plan streams the parts through, zero for a part that loads
@@ -80,6 +86,7 @@ struct StreamedMemoryInputs final {
 struct StreamedMemoryPlan final {
   uint64_t expertBytes = 0;
   uint64_t expertFloorBytes = 0;
+  uint64_t expertDeferredCapBytes = 0;
   double expertFloorShare = model::kExpertFloorShare;
   uint64_t tableBytes = 0;
   // The room an automatic experts' store that streams leaves cached states

@@ -379,10 +379,10 @@ struct ExpertStore::Impl {
   [[nodiscard]] bool mayShrink() const {
     return !released && failure.empty() && pending.empty() && !backend.commandInFlight();
   }
-  [[nodiscard]] uint32_t growingSize() const noexcept;
+  [[nodiscard]] uint32_t growingSize(uint64_t maxLiveBytes = 0) const noexcept;
   // Gives size `index`'s live chunks from `live` on back (releaseAboveFloor,
   // releaseToFloor); returns their bytes.
-  uint64_t shrink(uint32_t index, uint32_t live);
+  uint64_t shrink(uint32_t index, uint32_t live, bool quiet = false);
   // Takes size `index`'s next chunk back under `admit`, its slots free.
   [[nodiscard]] metal::AllocationResult grow(uint32_t index, const metal::AllocationAdmission &admit);
   // The expert in slot `from` of `size` moves to its free slot `to`: its
@@ -472,6 +472,11 @@ struct ExpertStore::Impl {
   std::vector<uint64_t> routedIn;
   std::string failure;
   ExpertStoreStats counters;
+  // Elastic cap bytes reserved for temporary zero-sum borrowing and the
+  // currently active cap ceiling (capBytes - deferredCapBytes + borrowed).
+  uint64_t deferredCapBytes = 0;
+  uint64_t activeCapBytes = 0;
+  uint64_t borrowedBytes = 0;
   // The staging and tables (fixedBytes), which counters' bytes count.
   uint64_t fixedBytes = 0;
   mutable std::mutex statsMutex;
@@ -893,11 +898,15 @@ uint32_t ExpertStore::Impl::shrinkingSize(std::span<const uint32_t> live) const 
   return chosen;
 }
 
-uint32_t ExpertStore::Impl::growingSize() const noexcept {
+uint32_t ExpertStore::Impl::growingSize(uint64_t maxLiveBytes) const noexcept {
+  const uint64_t capLimit = maxLiveBytes ? (activeCapBytes ? std::min(activeCapBytes, maxLiveBytes) : maxLiveBytes)
+                                         : activeCapBytes;
   uint32_t chosen = kNoSlot;
   for (uint32_t index = 0; index < sizes.size(); ++index) {
     const Size &size = sizes[index];
-    if (size.chunks.liveChunks() == size.chunks.chunks()) continue;
+    const uint32_t live = size.chunks.liveChunks();
+    if (live == size.chunks.chunks()) continue;
+    if (capLimit && counters.liveBytes + size.buffers[live].sizeBytes() > capLimit) continue;
     if (chosen == kNoSlot ||
         uint64_t{size.aboveFloor()} * sizes[chosen].slots < uint64_t{sizes[chosen].aboveFloor()} * size.slots)
       chosen = index;
@@ -913,7 +922,7 @@ uint32_t ExpertStore::Impl::growingSize() const noexcept {
 // by a load in flight could move under it, so no command is in flight, and
 // every command before succeeded (ExpertStore.hpp): no load is unfinished.
 // Logs a line with what moved and what the store holds after.
-uint64_t ExpertStore::Impl::shrink(uint32_t index, uint32_t live) {
+uint64_t ExpertStore::Impl::shrink(uint32_t index, uint32_t live, bool quiet) {
   const AwakeClock::time_point started = AwakeClock::now();
   Size &size = sizes[index];
   const uint32_t chunks = size.chunks.liveChunks();
@@ -941,10 +950,12 @@ uint64_t ExpertStore::Impl::shrink(uint32_t index, uint32_t live) {
   countLive();
   const double took = millisecondsSince(started);
   publish();
-  logLine("Expert store gave back ", chunks - live == 1 ? "a chunk" : std::to_string(chunks - live) + " chunks",
-          " of ", bytes >> 20, " MiB while memory is short, in ", std::fixed, std::setprecision(1), took,
-          " ms: ", moved, " experts moved below ", chunks - live == 1 ? "it" : "them", " and ", evicted,
-          " evicted; ", counters.chunks, " of ", counters.capChunks, " chunks hold ", counters.slots, " slots.");
+  if (!quiet) {
+    logLine("Expert store gave back ", chunks - live == 1 ? "a chunk" : std::to_string(chunks - live) + " chunks",
+            " of ", bytes >> 20, " MiB while memory is short, in ", std::fixed, std::setprecision(1), took,
+            " ms: ", moved, " experts moved below ", chunks - live == 1 ? "it" : "them", " and ", evicted,
+            " evicted; ", counters.chunks, " of ", counters.capChunks, " chunks hold ", counters.slots, " slots.");
+  }
   return bytes;
 }
 
@@ -1214,8 +1225,10 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
     if (size.streams)
       impl.counters.slotBytes.push_back(detail::expertSlotGroup(slotPlanes).bytes /
                                         detail::expertSlotGroup(slotPlanes).slots);
+    const uint64_t chunkBytes =
+        options.deferredCapBytes ? std::min(options.elasticChunkBytes, uint64_t{32ULL << 20}) : options.elasticChunkBytes;
     size.chunkLayout = size.streams ? streamedExpertChunkLayout(slotPlanes, size.slots, floorSlots, shape.experts,
-                                                                largest, options.elasticChunkBytes, options.floorShare)
+                                                                largest, chunkBytes, options.floorShare)
                                     : wholeExpertChunkLayout(slotPlanes, size.slots, largest);
     const ExpertChunkLayout &chunks = size.chunkLayout;
     std::vector<metal::MetalBuffer> planes;
@@ -1279,6 +1292,10 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
   impl.fixedBytes = fixed;
   impl.counters.capBytes += fixed;
   impl.counters.floorBytes += fixed;
+  const uint64_t elasticBytes =
+      impl.counters.capBytes > impl.counters.floorBytes ? impl.counters.capBytes - impl.counters.floorBytes : 0;
+  impl.deferredCapBytes = std::min(options.deferredCapBytes, elasticBytes);
+  impl.activeCapBytes = impl.counters.capBytes - impl.deferredCapBytes;
   impl.counters.stagingBytes = impl.staging.sizeBytes();
   for (const Impl::Size &size : impl.sizes) {
     impl.counters.capChunks += size.chunkLayout.chunks;
@@ -1292,6 +1309,75 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
 ExpertStore::~ExpertStore() = default;
 
 uint32_t ExpertStore::cycleRows() noexcept { return kCycleRows; }
+
+uint64_t ExpertStore::deferredCapBytes() const noexcept { return impl_->deferredCapBytes; }
+
+uint64_t ExpertStore::borrowBudget(uint64_t bytes, std::string_view source) {
+  std::lock_guard lock(impl_->mutex);
+  Impl &impl = *impl_;
+  if (!bytes || !impl.deferredCapBytes || impl.released || !impl.failure.empty() || impl.backend.commandInFlight())
+    return 0;
+  impl.activeCapBytes = std::min(impl.counters.capBytes, impl.activeCapBytes + bytes);
+  // Strictly zero-sum: never grow by more bytes than the lender just released.
+  const uint64_t maxLiveBytes = std::min(impl.activeCapBytes, impl.counters.liveBytes + bytes);
+  if (maxLiveBytes <= impl.counters.liveBytes) return 0;
+  const metal::AllocationAdmission directAdmit = [](uint64_t, const std::function<void()> &allocate) {
+    allocate();
+    return metal::AllocationResult{};
+  };
+  uint64_t grownBytes = 0;
+  uint32_t grownChunks = 0;
+  for (uint32_t index = impl.growingSize(maxLiveBytes); index != kNoSlot; index = impl.growingSize(maxLiveBytes)) {
+    const uint64_t chunkBytes = impl.sizes[index].buffers[impl.sizes[index].chunks.liveChunks()].sizeBytes();
+    if (!impl.grow(index, directAdmit)) break;
+    ++impl.counters.regrows;
+    ++grownChunks;
+    grownBytes += chunkBytes;
+    impl.countLive();
+  }
+  impl.borrowedBytes += grownBytes;
+  impl.publish();
+  if (grownChunks) {
+    logLine("Expert store borrowed ", grownBytes >> 20, " MiB (", grownChunks,
+            grownChunks == 1 ? " chunk" : " chunks", ") from ", source, "; ",
+            impl.counters.chunks, " of ", impl.counters.capChunks, " chunks hold ", impl.counters.slots, " slots.");
+  }
+  return grownBytes;
+}
+
+void ExpertStore::returnBudget(uint64_t bytes) {
+  std::lock_guard lock(impl_->mutex);
+  Impl &impl = *impl_;
+  if (!bytes || !impl.deferredCapBytes) return;
+  const uint64_t baseCap = impl.counters.capBytes - impl.deferredCapBytes;
+  impl.activeCapBytes = impl.activeCapBytes > baseCap + bytes ? impl.activeCapBytes - bytes : baseCap;
+  const uint64_t toReturn = std::min(impl.borrowedBytes, bytes);
+  impl.borrowedBytes -= toReturn;
+  if (impl.released || !impl.failure.empty() || impl.backend.commandInFlight()) {
+    impl.publish();
+    return;
+  }
+  // Compute target live chunk counts across all sizes first so each size runs
+  // at most ONE compaction pass instead of shrinking one chunk at a time.
+  std::vector<uint32_t> targetLive;
+  targetLive.reserve(impl.sizes.size());
+  for (const Impl::Size &size : impl.sizes) targetLive.push_back(size.chunks.liveChunks());
+  uint64_t plannedReturn = 0;
+  uint64_t projectedLive = impl.counters.liveBytes;
+  while (plannedReturn < toReturn || projectedLive > impl.activeCapBytes) {
+    const uint32_t index = impl.shrinkingSize(targetLive);
+    if (index == kNoSlot) break;
+    const uint32_t nextLive = --targetLive[index];
+    const uint64_t chunkBytes = impl.sizes[index].buffers[nextLive].sizeBytes();
+    plannedReturn += chunkBytes;
+    projectedLive = projectedLive > chunkBytes ? projectedLive - chunkBytes : 0;
+  }
+  for (uint32_t index = 0; index < impl.sizes.size(); ++index) {
+    if (targetLive[index] < impl.sizes[index].chunks.liveChunks())
+      impl.shrink(index, targetLive[index], /*quiet=*/true);
+  }
+  impl.publish();
+}
 
 void ExpertStore::bind(uint32_t block, ops::BlockMoeWeights &weights) {
   Impl &impl = *impl_;
@@ -1491,7 +1577,10 @@ uint64_t ExpertStore::releaseAboveFloor() {
   Impl &impl = *impl_;
   if (!impl.mayShrink()) return 0;
   const uint32_t index = impl.shrinkingSize();
-  return index == kNoSlot ? 0 : impl.shrink(index, impl.sizes[index].chunks.liveChunks() - 1);
+  if (index == kNoSlot) return 0;
+  const uint64_t released = impl.shrink(index, impl.sizes[index].chunks.liveChunks() - 1);
+  impl.borrowedBytes = impl.borrowedBytes > released ? impl.borrowedBytes - released : 0;
+  return released;
 }
 
 uint64_t ExpertStore::releaseToFloor() {
@@ -1503,6 +1592,7 @@ uint64_t ExpertStore::releaseToFloor() {
     if (const uint32_t floor = impl.sizes[index].chunkLayout.floorChunks;
         impl.sizes[index].chunks.liveChunks() > floor)
       bytes += impl.shrink(index, floor);
+  impl.borrowedBytes = 0;
   return bytes;
 }
 

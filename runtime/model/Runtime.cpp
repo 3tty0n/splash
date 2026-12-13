@@ -36,6 +36,12 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#ifdef __APPLE__
+#include <dispatch/dispatch.h>
+#include <mach/mach.h>
+#include <mach/mach_host.h>
+#include <sys/sysctl.h>
+#endif
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -554,6 +560,10 @@ struct Runtime::Impl {
   static constexpr uint64_t kEmbeddingCacheBytes = 512ULL * 1024 * 1024;
   std::list<std::shared_ptr<ImageRows>> embeddingCache;
   uint64_t embeddingCacheBytes = 0;
+  // Idle KV-spill reader bytes currently lent to ExpertStore while no request spills.
+  uint64_t spillReaderLentBytes = 0;
+  uint64_t prefillLentBytes = 0;
+  uint64_t metalBudgetBytes = 0;
   // A state in RAM that resumes inside an image, with the rows it needs: its
   // boundary lies less than a page before the image's end, so a restore
   // there injects the image's last rows. The pointer the cache keeps owns
@@ -785,6 +795,7 @@ struct Runtime::Impl {
         operators(value.operators),
         kvPages(value.kvPages),
         states(value.stateStorage),
+        metalBudgetBytes(value.metalBudgetBytes),
         sampling(geometry.target.vocabularySize),
         targetModel(std::visit(
                         [&](const auto &weights) {
@@ -1411,6 +1422,96 @@ struct Runtime::Impl {
   // A command keeps every rule of the commands the runtime runs
   // (commandViolation), checked before anything of it is encoded or
   // written: std::invalid_argument names the first it breaks.
+  // Matches MemoryGovernor::estimateHostMemory() (free - speculative +
+  // fileBacked + purgeable + compression savings when pressure != Critical).
+  static uint64_t queryHostAvailableBytes() noexcept {
+#ifdef __APPLE__
+    mach_port_t host = mach_host_self();
+    vm_size_t pageSize = 0;
+    vm_statistics64_data_t vm{};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    const kern_return_t ok1 = host_page_size(host, &pageSize);
+    const kern_return_t ok2 = host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vm), &count);
+    mach_port_deallocate(mach_task_self(), host);
+    if (ok1 != KERN_SUCCESS || ok2 != KERN_SUCCESS || !pageSize || vm.speculative_count > vm.free_count) return 0;
+    uint64_t pages = (uint64_t{vm.free_count} - vm.speculative_count) + vm.external_page_count + vm.purgeable_count;
+    uint32_t level = DISPATCH_MEMORYPRESSURE_CRITICAL;
+    size_t levelSize = sizeof(level);
+    const bool allowCompression =
+        sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &levelSize, nullptr, 0) == 0 &&
+        levelSize == sizeof(level) && level != DISPATCH_MEMORYPRESSURE_CRITICAL;
+    if (allowCompression) {
+      const uint64_t anon = vm.internal_page_count;
+      const uint64_t comp = vm.compressor_page_count;
+      const uint64_t uncomp = vm.total_uncompressed_pages_in_compressor;
+      uint64_t credit = 0;
+      if (!comp || uncomp / 2 >= comp)
+        credit = anon / 2;
+      else if (uncomp > comp)
+        credit = anon - static_cast<uint64_t>(static_cast<unsigned __int128>(anon) * comp / uncomp);
+      pages += credit;
+    }
+    return pages * uint64_t{pageSize};
+#else
+    return 0;
+#endif
+  }
+
+  void borrowIdleSpillReaders() {
+    if (spillReaderLentBytes || backend.commandInFlight() || !blockCache || !historyStream) return;
+    ExpertStore *store = model.expertStore();
+    if (!store || !store->deferredCapBytes()) return;
+    if (blockCache->stats().bytes != 0 || historyStream->stats().stagingBytes != 0) return;
+    const uint64_t baseSpillBytes = blockCache->floorBytes(1);
+    if (!baseSpillBytes) return;
+    uint64_t targetBytes = baseSpillBytes;
+    if (metalBudgetBytes) {
+      // Beyond baseSpillBytes (idle hot_kv/staging), also borrow idle >256K
+      // KV-spill floor chunks already in ExpertStore's elastic cap when both
+      // the Metal budget (352 MiB safety margin) AND macOS host available
+      // memory (2,150 MiB floor, safely above macOS filecache_min) have room.
+      constexpr uint64_t kBudgetSafetyMarginBytes = 352ULL << 20;
+      constexpr uint64_t kHostSafeFloorBytes = 2150ULL << 20;
+      const uint64_t currentMetal = backend.memoryStats().allocatedBytes;
+      const uint64_t availInBudget = metalBudgetBytes > currentMetal + kBudgetSafetyMarginBytes
+                                         ? metalBudgetBytes - currentMetal - kBudgetSafetyMarginBytes
+                                         : 0;
+      const uint64_t hostAvail = queryHostAvailableBytes();
+      const uint64_t hostExtra = hostAvail > kHostSafeFloorBytes + baseSpillBytes
+                                     ? hostAvail - kHostSafeFloorBytes - baseSpillBytes
+                                     : 0;
+      const uint64_t safeTarget = std::min(availInBudget, baseSpillBytes + hostExtra);
+      targetBytes = std::max(baseSpillBytes, safeTarget);
+    }
+    spillReaderLentBytes = store->borrowBudget(targetBytes, "idle KV/spill headroom");
+  }
+
+  void ensureSpillReadersAvailable() {
+    if (!spillReaderLentBytes) return;
+    if (ExpertStore *store = model.expertStore()) store->returnBudget(spillReaderLentBytes);
+    spillReaderLentBytes = 0;
+  }
+
+  void ensurePrefillArenaLive() {
+    if (!prefillArena->released()) return;
+    if (prefillLentBytes) {
+      if (ExpertStore *store = model.expertStore()) store->returnBudget(prefillLentBytes);
+      prefillLentBytes = 0;
+    }
+    prefillArena->restore(backend);
+    targetModel->restorePrefillScratch();
+  }
+
+  void releasePrefillForDecode() {
+    if (prefillArena->released() || backend.commandInFlight()) return;
+    ExpertStore *store = model.expertStore();
+    if (!store || !store->deferredCapBytes()) return;
+    const uint64_t lent = prefillArena->releasableBytes() + targetModel->releasablePrefillScratchBytes();
+    prefillArena->release(backend);
+    targetModel->releasePrefillScratch();
+    prefillLentBytes = store->borrowBudget(lent, "idle prefill arena");
+  }
+
   void requireCommand(const BatchPlan &plan, std::span<const ModelBatchItem> items) const {
     if (const std::optional<std::string_view> broken = commandViolation(limits, plan, items))
       throw std::invalid_argument(std::string(*broken));
@@ -3922,10 +4023,13 @@ Runtime::submit(const BatchPlan &plan, std::span<const ModelBatchItem> items,
                 std::function<void()> completion) {
   // The staging of a request that left while another command ran.
   impl_->releaseLeftStaging();
+  impl_->borrowIdleSpillReaders();
   switch (plan.kind) {
   case WorkKind::Prefill:
+    impl_->ensurePrefillArenaLive();
     return prefillAsync(plan, items, std::move(completion));
   case WorkKind::Decode:
+    impl_->releasePrefillForDecode();
     return decodeAsync(plan, items, std::move(completion));
   }
   throw std::logic_error("unknown model work kind");
@@ -3935,6 +4039,7 @@ std::unique_ptr<ModelBatchTicket>
 Runtime::prefillAsync(const BatchPlan &plan,
                       std::span<const ModelBatchItem> items,
                       std::function<void()> completion) {
+  impl_->ensurePrefillArenaLive();
   impl_->requireCommand(plan, items);
   validatePlan(plan, items, WorkKind::Prefill);
   if (plan.decodeStage != DecodeStage::Regular) {
@@ -4506,6 +4611,7 @@ uint64_t Runtime::hotFloorShortfall(std::span<const uint64_t> requestIds) const 
 // retry spares it (Impl::stagingHeld). It stays the other prompts' it was
 // reserved for, whose commands between their passes stream into it.
 ModelMemoryAdmission Runtime::reserveSpilledReads(uint64_t requestId, SpilledReadNeed need) {
+  impl_->ensureSpillReadersAvailable();
   const uint32_t lane = residentLane(requestId);
   if (need.kind == WorkKind::Prefill)
     return impl_->historyStream ? impl_->reserveStaging(requestId, need.pages) : ModelMemoryAdmission{.ok = true};
@@ -5100,7 +5206,7 @@ WarmupStepResult Runtime::warmupCompositeStateRestore() {
 
 ModelMemoryActual Runtime::actualRuntimeMemory() const {
   const QwenTargetScratchBytes target = impl_->targetModel->allocatedScratchBytes();
-  return {impl_->states.actualAllocatedBytes(), impl_->prefillArena->bytes() + target.prefill,
+  return {impl_->states.actualAllocatedBytes(), impl_->prefillArena->liveBytes() + target.prefill,
           impl_->decodeArena->bytes() + target.decode, impl_->states.stagingBytes()};
 }
 
@@ -5110,6 +5216,7 @@ void Runtime::setAneFfn(ops::AneFfn *split) {
 }
 
 void Runtime::withPrefillFfn(const PrefillFfnUse &use) {
+  impl_->ensurePrefillArenaLive();
   const QwenTargetPrefillBuffers buffers = prefillBuffers(*impl_->prefillArena, 0);
   use(buffers.ffn(), buffers.hidden);
 }
@@ -5174,7 +5281,8 @@ ModelMemoryPlan memoryPlanOf(const ModelDescriptor &descriptor, ops::GdnStateFor
           tables,
           decodePageTableBytes(geometry, operators, geometry.target.kvLayout.blockPages()) - tables,
           geometry.target.shardedSelection,
-          plannedDecodeBytes(sharded, operators) - plannedDecodeBytes(geometry, operators)};
+          plannedDecodeBytes(sharded, operators) - plannedDecodeBytes(geometry, operators),
+          prefillReleasableBytes(geometry, operators) + geometry.targetScratch.prefill};
 }
 
 } // namespace

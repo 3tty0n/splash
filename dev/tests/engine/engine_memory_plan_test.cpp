@@ -1487,6 +1487,29 @@ void testContextBoundNames() {
           "the context bound is misnamed");
 }
 
+
+
+void testElasticPrefillShareExtendsDeferredCap() {
+  StreamedMemoryInputs base = kFlashNext.inputs(kM6);
+  base.windowTokens = 1'048'576;
+  base.requestedContextTokens = 1'048'576;
+  base.activeLimitBytes = 16 * kGiB;
+  base.elasticIdleSharing = true;
+  const StreamedMemoryPlan withoutPrefillShare = requirePlan(base);
+  StreamedMemoryInputs withPrefill = base;
+  withPrefill.elasticPrefillShareBytes = 460 * kMiB;
+  const StreamedMemoryPlan shared = requirePlan(withPrefill);
+  require(shared.expertFloorBytes == withoutPrefillShare.expertFloorBytes,
+          "elasticPrefillShareBytes must preserve the prefill-safe expert floor");
+  require(withoutPrefillShare.expertDeferredCapBytes == withoutPrefillShare.spill.readerBytes(),
+          "elasticIdleSharing did not include idle spill reader bytes in deferredCapBytes");
+  require(shared.expertDeferredCapBytes == withoutPrefillShare.expertDeferredCapBytes + 460 * kMiB,
+          "elasticPrefillShareBytes did not add prefill share onto deferredCapBytes");
+  require(shared.expertBytes == withoutPrefillShare.expertBytes + 460 * kMiB,
+          "elasticPrefillShareBytes did not extend expert cap by prefill share");
+  require(shared.expertFloorShare < withoutPrefillShare.expertFloorShare,
+          "elasticPrefillShareBytes did not adjust expertFloorShare");
+}
 } // namespace
 
 void testDeviceValidationNamesTheMacosFloor() {
@@ -1590,7 +1613,8 @@ int main() {
     testDeviceValidationNamesTheMacosFloor();
     testDeviceValidationNamesTheThreadgroupWidth();
     testDeviceValidationMessageNamesWhatTheMacHas();
-    std::cout << "elastic memory plan tests passed\n";
+    testElasticPrefillShareExtendsDeferredCap();
+  std::cout << "elastic memory plan tests passed\n";
     return EXIT_SUCCESS;
   } catch (const std::exception &error) {
     std::cerr << "elastic memory plan tests failed: " << error.what() << '\n';

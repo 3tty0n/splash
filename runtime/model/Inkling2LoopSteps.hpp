@@ -84,6 +84,9 @@ public:
   [[nodiscard]] static QwenTargetScratchBytes scratchBytes(const QwenTargetGeometry &geometry,
                                                            const Inkling2LoopShape &shape, uint32_t prefillChunks);
   [[nodiscard]] QwenTargetScratchBytes allocatedBytes() const noexcept;
+  [[nodiscard]] uint64_t releasablePrefillBytes() const noexcept { return prefill_.sizeBytes(); }
+  void releasePrefill();
+  void restorePrefill();
 
   // Chunk `index`'s scratch of a prefill command.
   [[nodiscard]] Inkling2LoopScratch prefillScratch(uint32_t index) const;
@@ -105,6 +108,7 @@ private:
   metal::MetalBackend &backend_;
   uint32_t prefillChunks_ = 0;
   metal::MetalBuffer prefill_;
+  bool prefillReleased_ = false;
   metal::MetalBuffer decode_;
   std::vector<Placed> prefillTensors_;
   std::vector<Placed> decodeTensors_;

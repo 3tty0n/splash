@@ -113,6 +113,9 @@ public:
                                                            uint32_t prefillChunks, bool looped);
   // What the constructor allocated, scratchBytes' of its geometry.
   [[nodiscard]] QwenTargetScratchBytes allocatedBytes() const noexcept;
+  [[nodiscard]] uint64_t releasablePrefillBytes() const noexcept { return prefill_.sizeBytes(); }
+  void releasePrefill();
+  void restorePrefill();
 
   // Chunk `index`'s scratch of a prefill command.
   [[nodiscard]] Qwen4Scratch prefillScratch(uint32_t index) const;
@@ -193,6 +196,7 @@ private:
   // decodeBlocksOffset_ and the tokens before its rows from byte
   // decodePriorOffset_.
   metal::MetalBuffer prefill_;
+  bool prefillReleased_ = false;
   metal::MetalBuffer decode_;
   std::vector<Placed> prefillTensors_;
   std::vector<Placed> decodeTensors_;

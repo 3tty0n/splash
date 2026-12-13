@@ -202,7 +202,22 @@ QwenTargetScratchBytes Inkling2LoopSteps::scratchBytes(const QwenTargetGeometry 
 }
 
 QwenTargetScratchBytes Inkling2LoopSteps::allocatedBytes() const noexcept {
-  return {prefill_.sizeBytes(), decode_.sizeBytes()};
+  return {prefillReleased_ ? 0 : prefill_.sizeBytes(), decode_.sizeBytes()};
+}
+
+void Inkling2LoopSteps::releasePrefill() {
+  if (prefillReleased_ || !prefill_) return;
+  backend_.releaseMemory(prefill_);
+  prefillReleased_ = true;
+}
+
+void Inkling2LoopSteps::restorePrefill() {
+  if (!prefillReleased_) return;
+  backend_.restoreMemory(prefill_);
+  const Inkling2LoopScratch scratch = prefillScratch(0);
+  for (const metal::MetalBuffer &zeros : {scratch.zeros, scratch.gateCounters})
+    std::memset(zeros.contents(), 0, zeros.sizeBytes());
+  prefillReleased_ = false;
 }
 
 Inkling2LoopScratch Inkling2LoopSteps::prefillScratch(uint32_t index) const {

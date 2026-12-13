@@ -328,6 +328,25 @@ StreamedMemoryResult planParts(const StreamedMemoryInputs &in, const Part &exper
   // (expertFloorShare; model::ExpertStoreOptions).
   plan.expertFloorBytes = experts.sized ? experts.charged : 0;
   plan.expertFloorShare = experts.sized ? 1.0 : expertFloorShare(spill.enabled);
+  // Zero-sum elastic sharing of idle prefill buffers during decode and idle
+  // KV-spill reader memory while no request is spilling: keep the guaranteed
+  // floor unchanged while extending the deferred elastic cap; ExpertStore only
+  // activates these chunks when Runtime lends them and returns them before
+  // prefill or spill allocates.
+  const uint64_t idleSpillShareBytes = (in.elasticIdleSharing && spill.enabled) ? spill.readerBytes() : 0;
+  const uint64_t deferredShareBytes =
+      (in.elasticIdleSharing ? in.elasticPrefillShareBytes : 0) + idleSpillShareBytes;
+  if (deferredShareBytes && experts.automatic && plan.expertBytes && plan.expertBytes < experts.all) {
+    const uint64_t prevCap = plan.expertBytes;
+    const uint64_t floorBytes = plan.expertFloorBytes ? plan.expertFloorBytes : plan.expertBytes;
+    const uint64_t newCap = std::min(experts.all, prevCap + deferredShareBytes);
+    if (newCap > prevCap) {
+      plan.expertFloorBytes = floorBytes;
+      plan.expertBytes = newCap;
+      plan.expertFloorShare = static_cast<double>(floorBytes) / static_cast<double>(newCap);
+      plan.expertDeferredCapBytes = newCap - prevCap;
+    }
+  }
   plan.tableBytes = table.streams ? table.charged : 0;
   if (table.automatic) {
     const uint64_t take =

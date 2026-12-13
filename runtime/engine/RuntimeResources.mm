@@ -854,6 +854,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   // the ledger grows into: the engine's plan holds them all the same
   // (ModelMemoryFootprint::hostHeldBackBytes).
   uint64_t hostHeldBackBytes = 0;
+  uint64_t prefillReleasableBytes = 0;
   // The pages of a prefill group's rows (model::kPrefillGroupChunks chunks).
   constexpr uint32_t groupPages =
       model::kPrefillGroupChunks * model::ExecutionLimits::prefillTokenBudget / kv::kPageTokens;
@@ -884,7 +885,9 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
          .activeLimitBytes = activeLimitBytes,
          .cachedStateBytes = stateBytes,
          .groupPages = groupPages,
-         .lanes = lanes});
+         .lanes = lanes,
+         .elasticIdleSharing = (lanes == 1),
+         .elasticPrefillShareBytes = (lanes == 1) ? prefillReleasableBytes : 0});
   };
   // The plan of the parts as configured, which sizes their stores.
   const auto sizingPlan = [&](uint64_t stagingBytes) {
@@ -926,6 +929,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
       const auto arenas = [&](model::StreamedParts parts) {
         const model::ModelMemoryPlan streamed = model::plannedRuntimeMemory(
             config.model, target, operators, config.kvFormat, config.stateFormat, parts, lanes, sharded);
+        if (parts.experts) prefillReleasableBytes = streamed.sharedPrefillReleasableBytes;
         return streamed.sharedPrefillPlannedAllocatedBytes + streamed.sharedDecodePlannedAllocatedBytes;
       };
       for (const bool table : {false, true}) {
@@ -952,7 +956,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                                    .expertFloorBytes = plan.expertFloorBytes,
                                    .expertFloorShare = plan.expertFloorShare,
                                    .readers = readers,
-                                   .weights = config.weights};
+                                   .weights = config.weights,
+                                   .expertDeferredCapBytes = plan.expertDeferredCapBytes};
   };
   model::ModelLoadOptions loadOptions;
   // The room the stores' plan leaves cached states beside the K/V.
@@ -1139,7 +1144,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   const auto ready = [&] {
     if (const model::ExpertStore *store = loaded.expertStore()) {
       const model::ExpertStoreStats stats = store->stats();
-      hostHeldBackBytes = stats.capBytes - stats.liveBytes;
+      const uint64_t heldBack = stats.capBytes > stats.liveBytes ? stats.capBytes - stats.liveBytes : 0;
+      hostHeldBackBytes = heldBack > store->deferredCapBytes() ? heldBack - store->deferredCapBytes() : 0;
     }
     if (model::SparseRowStore *table = loaded.streamedTable())
       table->commit();
@@ -1588,7 +1594,11 @@ model::RuntimeContext RuntimeResources::modelContext() {
           historyStream_.get(), verifyRows_, [key](uint32_t lanes) { return ane::recall(key + std::to_string(lanes)); },
           [key](uint32_t lanes, std::string_view line) { ane::remember(key + std::to_string(lanes), line); },
           [key](uint32_t lanes) { ane::forget(key + std::to_string(lanes)); },
-          memoryPlan_.breakdown().maximumBatchWidth, memoryPlan_.model().footprint.runtime.shardedSelection};
+          memoryPlan_.breakdown().maximumBatchWidth, memoryPlan_.model().footprint.runtime.shardedSelection,
+          saturatingSubtract(memoryPlan_.breakdown().hardBudgetBytes,
+                             memoryPlan_.breakdown().pipelineReserveBytes +
+                                 memoryPlan_.breakdown().runtimeOverheadReserveBytes +
+                                 memoryPlan_.breakdown().streamedTableBytes)};
 }
 
 EngineSpillConfig RuntimeResources::spillConfig() const noexcept {

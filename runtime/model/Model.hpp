@@ -830,6 +830,7 @@ struct ModelMemoryPlan final {
   // the target has none.
   bool shardedSelection = true;
   uint64_t shardedSelectionBytes = 0;
+  uint64_t sharedPrefillReleasableBytes = 0;
 
   // Fits arenas planned without sharded selection's scratch to the context
   // a plan of them holds, `heldTokens`, or the one asked for where that is
