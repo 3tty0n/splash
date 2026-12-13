@@ -104,8 +104,8 @@ void writeModel(json::Writer &w, const ModelMemoryProfile &model) {
           .field("shared_decode_bytes", footprint.runtime.sharedDecodePlannedAllocatedBytes)
           .field("page_table_bytes", footprint.runtime.pageTableBytes)
           .field("window_table_bytes", footprint.runtime.windowTableBytes)
-          .field("pipeline_reserve_bytes", model::kPipelineReserveBytes)
-          .field("runtime_overhead_reserve_bytes", model::kRuntimeOverheadReserveBytes)
+          .field("pipeline_reserve_bytes", footprint.pipelineReserveBytes)
+          .field("runtime_overhead_reserve_bytes", footprint.runtimeOverheadReserveBytes)
           .field("streamed_table_bytes", footprint.streamedTableBytes)
           .field("ane_ffn_bytes", footprint.aneFfnBytes)
           .field("state_staging_bytes", footprint.stateStagingBytes);
@@ -281,7 +281,7 @@ uint64_t ModelMemoryProfile::fixedRuntimeBytes() const {
            footprint.visionWeightsBytes,
            footprint.runtime.sharedPrefillPlannedAllocatedBytes,
            footprint.runtime.sharedDecodePlannedAllocatedBytes,
-           model::kPipelineReserveBytes, model::kRuntimeOverheadReserveBytes,
+           footprint.pipelineReserveBytes, footprint.runtimeOverheadReserveBytes,
            footprint.streamedTableBytes, footprint.aneFfnBytes, footprint.stateStagingBytes,
            footprint.hostHeldBackBytes}) {
     if (!checkedAdd(result, value, result)) {
@@ -476,8 +476,8 @@ evaluateEngineMemoryPlan(const DeviceCapabilities &device,
   breakdown.sharedDecodeBytes =
       model.footprint.runtime.sharedDecodePlannedAllocatedBytes;
   breakdown.maximumBatchWidth = model.footprint.runtime.lanes;
-  breakdown.pipelineReserveBytes = model::kPipelineReserveBytes;
-  breakdown.runtimeOverheadReserveBytes = model::kRuntimeOverheadReserveBytes;
+  breakdown.pipelineReserveBytes = model.footprint.pipelineReserveBytes;
+  breakdown.runtimeOverheadReserveBytes = model.footprint.runtimeOverheadReserveBytes;
   breakdown.stateStagingBytes = model.footprint.stateStagingBytes;
   breakdown.aneFfnBytes = model.footprint.aneFfnBytes;
   breakdown.streamedTableBytes = model.footprint.streamedTableBytes;

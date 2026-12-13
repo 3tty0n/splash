@@ -591,7 +591,11 @@ public:
       if (sizes[index]) tensors_[index] = backend.view(base_, draftCursor, sizes[index]);
       draftCursor += alignUp(sizes[index]);
     }
-    uint64_t cursor = std::max(targetLayout.bytes, draftCursor);
+    const uint64_t scratchEnd =
+        checkedAdd(targetLayout.carried, geometry.targetScratch.prefillTransient, "prefill arena");
+    uint64_t cursor = std::max({targetLayout.bytes, draftCursor, scratchEnd});
+    if (cursor > targetLayout.carried)
+      transientRegion_ = backend.view(base_, targetLayout.carried, cursor - targetLayout.carried);
     for (uint32_t index = 0; index < sizes.size(); ++index) {
       if (prefillDraftContextTensor(static_cast<PrefillTensor>(index))) continue;
       if (sizes[index]) {
@@ -637,6 +641,9 @@ public:
     return tensors_[index];
   }
   [[nodiscard]] uint32_t chunks() const noexcept { return chunks_; }
+  // Shared transient region overlaying TargetArena's phase scratch; safe for
+  // family-specific prefill scratch whose execution is disjoint from mixer/FFN phases.
+  [[nodiscard]] metal::MetalBuffer transientRegion() const { return transientRegion_; }
   // A group's scratch cell (PrefillTensor::GroupCell), whose views are empty
   // when cells have no bytes; null without groups. Its layers share one
   // layer's state, as a state passes from a chunk to the next within the
@@ -654,6 +661,7 @@ private:
   uint32_t chunks_ = 1;
   metal::MetalBuffer base_;
   TargetArena target_;
+  metal::MetalBuffer transientRegion_;
   std::array<metal::MetalBuffer, prefillTensorCount> tensors_{};
   std::array<std::vector<metal::MetalBuffer>, prefillTensorCount> chunkViews_{};
   std::optional<GdnParityBuffers> groupCell_;

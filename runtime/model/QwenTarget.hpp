@@ -438,6 +438,9 @@ struct QwenTargetFoldBuffers final {
 struct QwenTargetScratchBytes final {
   uint64_t prefill = 0;
   uint64_t decode = 0;
+  // Transient prefill scratch that can overlay TargetArena's transient phase
+  // region inside PrefillArena instead of allocating its own buffer.
+  uint64_t prefillTransient = 0;
 };
 
 // A layer's FFN, of one kind: its MoE block, null for a dense FFN, and its
@@ -885,7 +888,8 @@ template <class Layout, class Layer>
                                                          const QwenTargetGeometry &geometry,
                                                          metal::MetalBackend &backend,
                                                          const ops::ExecutionPlans &operators,
-                                                         uint32_t prefillChunks);
+                                                         uint32_t prefillChunks,
+                                                         metal::MetalBuffer prefillTransient = {});
 template <class Layout>
 [[nodiscard]] QwenTargetScratchBytes qwenTargetScratchBytes(const Layout &, const QwenTargetGeometry &, uint32_t,
                                                             uint64_t) {

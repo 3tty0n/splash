@@ -188,7 +188,9 @@ uint64_t prefillArenaBytes(const RuntimeGeometry &geometry,
   for (uint32_t index = 0; index < sizes.size(); ++index)
     if (prefillDraftContextTensor(static_cast<PrefillTensor>(index)))
       draftCursor = checkedAdd(draftCursor, alignUp(sizes[index]), "prefill arena");
-  uint64_t bytes = std::max(targetLayout.bytes, draftCursor);
+  const uint64_t scratchEnd =
+      checkedAdd(targetLayout.carried, geometry.targetScratch.prefillTransient, "prefill arena");
+  uint64_t bytes = std::max({targetLayout.bytes, draftCursor, scratchEnd});
   for (uint32_t index = 0; index < sizes.size(); ++index)
     if (!prefillDraftContextTensor(static_cast<PrefillTensor>(index)))
       bytes = checkedAdd(bytes, alignUp(sizes[index]), "prefill arena");

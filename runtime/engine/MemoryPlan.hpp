@@ -117,6 +117,8 @@ struct ModelMemoryFootprint final {
   // one request's K/V (StreamedMemoryPlan::cachedStatesBytes), which the K/V
   // capacity does not take; zero otherwise.
   uint64_t cachedStatesBytes = 0;
+  uint64_t pipelineReserveBytes = model::kPipelineReserveBytes;
+  uint64_t runtimeOverheadReserveBytes = model::kRuntimeOverheadReserveBytes;
 };
 
 // What a spill-capable target plans for long requests' K/V on the SSD cache

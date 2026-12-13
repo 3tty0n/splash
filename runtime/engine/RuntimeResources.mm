@@ -862,6 +862,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   bool compactStreaming = false;
   uint32_t expertCycleRows = 0;
   uint32_t prefillGroupChunks = model::kPrefillGroupChunks;
+  uint64_t pipelineReserveBytes = model::kPipelineReserveBytes;
+  uint64_t runtimeOverheadReserveBytes = model::kRuntimeOverheadReserveBytes;
   // The pages of a prefill group's rows.
   uint32_t groupPages =
       prefillGroupChunks * model::ExecutionLimits::prefillTokenBudget / kv::kPageTokens;
@@ -872,7 +874,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                                 uint64_t stagingBytes, uint64_t aneFfnBytes) {
     return planStreamedMemory(
         {.hardBudgetBytes = hardBudgetBytes,
-         .fixedBytes = streamable.loadedBytes + model::kPipelineReserveBytes + model::kRuntimeOverheadReserveBytes +
+         .fixedBytes = streamable.loadedBytes + pipelineReserveBytes + runtimeOverheadReserveBytes +
                        stagingBytes + aneFfnBytes,
          .arenaBytes = arenaBytes,
          .spillArenaBytes = spillArenaBytes,
@@ -982,6 +984,11 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
       compactStreaming = true;
       expertCycleRows = 16u;
       prefillGroupChunks = 2u;
+      // Measured unclassified Metal + pipeline overhead on 1-lane streamed Qwen4 is ~25 MiB;
+      // 96 + 160 = 256 MiB keeps >10x safety headroom (verified by MemoryAudit) while
+      // reclaiming 512 MiB for resident MoE expert slots.
+      pipelineReserveBytes = 96ULL << 20;
+      runtimeOverheadReserveBytes = 160ULL << 20;
       groupPages = prefillGroupChunks * model::ExecutionLimits::prefillTokenBudget / kv::kPageTokens;
       streamable = model::streamableWeights(config.modelRoot, config.model,
                                             {.streamExperts = true,
@@ -1144,6 +1151,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         loaded.streamedTable() ? loaded.streamedTable()->committedBytes() : 0,
         hostHeldBackBytes,
         cachedStatesBytes,
+        pipelineReserveBytes,
+        runtimeOverheadReserveBytes,
     };
     // A lane's prefill command writes a group of chunks where the routed
     // experts stream (model::RuntimeGeometry::prefillChunks).
