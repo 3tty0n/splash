@@ -2020,19 +2020,20 @@ int streamedDeferredBorrowReturn(MetalBackend &backend, const MoeShape &shape, c
   };
   static_cast<void>(store.growTowardCap(admitAll));
   if (store.stats().liveBytes != initial.floorBytes) fail("growTowardCap grew past activeCapBytes");
-  // Borrow half of deferred budget: must grow strictly <= borrowed bytes.
+  // Borrow first source (simulating idle KV spill cache): strictly <= lent bytes.
   const uint64_t half = store.deferredCapBytes() / 2;
-  store.borrowBudget(half);
+  const uint64_t firstGrown = store.borrowBudget(half, "test spill");
   const ExpertStoreStats afterHalf = store.stats();
-  if (afterHalf.liveBytes < initial.floorBytes || afterHalf.liveBytes - initial.floorBytes > half)
-    fail("partial borrowBudget exceeded strictly zero-sum lent bytes");
-  // Borrow remaining deferred budget up to full cap.
+  if (afterHalf.liveBytes != initial.floorBytes + firstGrown || firstGrown > half)
+    fail("first borrowBudget did not match exact grown bytes within lent bound");
+  // Borrow second source (simulating idle prefill arena) up to full cap.
   const uint64_t rest = store.deferredCapBytes() - half;
-  store.borrowBudget(rest);
+  const uint64_t secondGrown = store.borrowBudget(rest, "test prefill");
   const ExpertStoreStats afterFull = store.stats();
-  if (afterFull.liveBytes <= initial.floorBytes || afterFull.liveBytes > afterFull.capBytes)
-    fail("full borrowBudget did not grow deferred chunks within cap");
-  // Verify decode bitwise parity while borrowed.
+  if (afterFull.liveBytes != afterHalf.liveBytes + secondGrown || afterFull.liveBytes <= initial.floorBytes ||
+      afterFull.liveBytes > afterFull.capBytes)
+    fail("second borrowBudget did not grow deferred chunks cleanly within cap");
+  // Verify decode bitwise parity while both sources are borrowed.
   Buffers b;
   const StepPlan step = decodeStep(shape, 2);
   for (uint32_t block = 0; block < 2; ++block) {
@@ -2041,8 +2042,13 @@ int streamedDeferredBorrowReturn(MetalBackend &backend, const MoeShape &shape, c
     if (runWeights(backend, streamed[block], b, step) != want || !slotsHoldTheirExperts(m, streamed[block], b, step.plan))
       fail("decode output mismatch while borrowed");
   }
-  // Return full deferred budget: must shrink back to floor cleanly with parity.
-  store.returnBudget(store.deferredCapBytes());
+  // Return only the second source: first source must remain resident without drift.
+  store.returnBudget(secondGrown);
+  const ExpertStoreStats afterMidReturn = store.stats();
+  if (afterMidReturn.liveBytes != initial.floorBytes + firstGrown)
+    fail("returning second source drifted first source's live bytes");
+  // Return remaining first source: must shrink back to floor cleanly with parity.
+  store.returnBudget(firstGrown);
   const ExpertStoreStats afterReturn = store.stats();
   if (afterReturn.liveBytes != initial.floorBytes || afterReturn.growUnitBytes != 0)
     fail("returnBudget did not shrink back to floor");

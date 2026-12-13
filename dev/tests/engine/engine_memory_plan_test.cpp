@@ -1573,10 +1573,12 @@ void testElasticPrefillShareExtendsDeferredCap() {
   const StreamedMemoryPlan shared = requirePlan(withPrefill);
   require(shared.expertFloorBytes == withoutPrefillShare.expertFloorBytes,
           "elasticPrefillShareBytes must preserve the prefill-safe expert floor");
-  require(shared.expertDeferredCapBytes == 460 * kMiB,
-          "elasticPrefillShareBytes did not record deferredCapBytes");
-  require(shared.expertBytes == withoutPrefillShare.expertBytes + shared.expertDeferredCapBytes,
-          "elasticPrefillShareBytes did not extend expert cap by deferredCapBytes");
+  require(withoutPrefillShare.expertDeferredCapBytes == withoutPrefillShare.spill.readerBytes(),
+          "compactSpillSharing did not include idle spill reader bytes in deferredCapBytes");
+  require(shared.expertDeferredCapBytes == withoutPrefillShare.expertDeferredCapBytes + 460 * kMiB,
+          "elasticPrefillShareBytes did not add prefill share onto deferredCapBytes");
+  require(shared.expertBytes == withoutPrefillShare.expertBytes + 460 * kMiB,
+          "elasticPrefillShareBytes did not extend expert cap by prefill share");
   require(shared.expertFloorShare < withoutPrefillShare.expertFloorShare,
           "elasticPrefillShareBytes did not adjust expertFloorShare");
 }

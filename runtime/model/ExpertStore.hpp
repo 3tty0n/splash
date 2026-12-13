@@ -186,9 +186,10 @@ public:
   [[nodiscard]] uint32_t storeCycleRows() const noexcept;
   [[nodiscard]] uint32_t prefillGroupChunks() const noexcept;
   [[nodiscard]] uint64_t deferredCapBytes() const noexcept;
-  // Lends up to `bytes` of externally released Metal memory (e.g. PrefillArena)
-  // to this store's active cap and grows elastic chunks immediately (zero-sum).
-  void borrowBudget(uint64_t bytes);
+  // Lends up to `bytes` of externally released/idle Metal memory (e.g.
+  // PrefillArena or idle KV spill cache) to this store's active cap and grows
+  // elastic chunks immediately (strictly bounded by `bytes`).
+  uint64_t borrowBudget(uint64_t bytes, std::string_view source = "idle prefill arena");
   // Returns `bytes` of borrowed budget, shrinking elastic chunks above the
   // lowered active cap before the lender restores its Metal memory.
   void returnBudget(uint64_t bytes);

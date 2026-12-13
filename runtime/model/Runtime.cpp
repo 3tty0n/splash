@@ -554,6 +554,9 @@ struct Runtime::Impl {
   static constexpr uint64_t kEmbeddingCacheBytes = 512ULL * 1024 * 1024;
   std::list<std::shared_ptr<ImageRows>> embeddingCache;
   uint64_t embeddingCacheBytes = 0;
+  // Idle KV-spill reader bytes currently lent to ExpertStore while no request spills.
+  uint64_t spillReaderLentBytes = 0;
+  uint64_t prefillLentBytes = 0;
   // A state in RAM that resumes inside an image, with the rows it needs: its
   // boundary lies less than a page before the image's end, so a restore
   // there injects the image's last rows. The pointer the cache keeps owns
@@ -1411,10 +1414,28 @@ struct Runtime::Impl {
   // A command keeps every rule of the commands the runtime runs
   // (commandViolation), checked before anything of it is encoded or
   // written: std::invalid_argument names the first it breaks.
+  void borrowIdleSpillReaders() {
+    if (spillReaderLentBytes || backend.commandInFlight() || !blockCache || !historyStream) return;
+    ExpertStore *store = model.expertStore();
+    if (!store || !store->deferredCapBytes()) return;
+    if (blockCache->stats().bytes != 0 || historyStream->stats().stagingBytes != 0) return;
+    const uint64_t idleSpillBytes = blockCache->floorBytes(1);
+    if (!idleSpillBytes) return;
+    spillReaderLentBytes = store->borrowBudget(idleSpillBytes, "idle KV spill cache");
+  }
+
+  void ensureSpillReadersAvailable() {
+    if (!spillReaderLentBytes) return;
+    if (ExpertStore *store = model.expertStore()) store->returnBudget(spillReaderLentBytes);
+    spillReaderLentBytes = 0;
+  }
+
   void ensurePrefillArenaLive() {
     if (!prefillArena->released()) return;
-    const uint64_t lent = prefillArena->releasableBytes() + targetModel->releasablePrefillScratchBytes();
-    if (ExpertStore *store = model.expertStore()) store->returnBudget(lent);
+    if (prefillLentBytes) {
+      if (ExpertStore *store = model.expertStore()) store->returnBudget(prefillLentBytes);
+      prefillLentBytes = 0;
+    }
     prefillArena->restore(backend);
     targetModel->restorePrefillScratch();
   }
@@ -1426,7 +1447,7 @@ struct Runtime::Impl {
     const uint64_t lent = prefillArena->releasableBytes() + targetModel->releasablePrefillScratchBytes();
     prefillArena->release(backend);
     targetModel->releasePrefillScratch();
-    store->borrowBudget(lent);
+    prefillLentBytes = store->borrowBudget(lent, "idle prefill arena");
   }
 
   void requireCommand(const BatchPlan &plan, std::span<const ModelBatchItem> items) const {
@@ -3940,6 +3961,7 @@ Runtime::submit(const BatchPlan &plan, std::span<const ModelBatchItem> items,
                 std::function<void()> completion) {
   // The staging of a request that left while another command ran.
   impl_->releaseLeftStaging();
+  impl_->borrowIdleSpillReaders();
   switch (plan.kind) {
   case WorkKind::Prefill:
     impl_->ensurePrefillArenaLive();
@@ -4527,6 +4549,7 @@ uint64_t Runtime::hotFloorShortfall(std::span<const uint64_t> requestIds) const 
 // retry spares it (Impl::stagingHeld). It stays the other prompts' it was
 // reserved for, whose commands between their passes stream into it.
 ModelMemoryAdmission Runtime::reserveSpilledReads(uint64_t requestId, SpilledReadNeed need) {
+  impl_->ensureSpillReadersAvailable();
   const uint32_t lane = residentLane(requestId);
   if (need.kind == WorkKind::Prefill)
     return impl_->historyStream ? impl_->reserveStaging(requestId, need.pages) : ModelMemoryAdmission{.ok = true};

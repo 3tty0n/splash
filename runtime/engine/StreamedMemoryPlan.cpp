@@ -364,15 +364,19 @@ StreamedMemoryResult planParts(const StreamedMemoryInputs &in, const Part &exper
       }
     }
   }
-  // Zero-sum decode sharing of releasable PrefillArena bytes: keep the
-  // prefill-safe size as floorBytes while extending the elastic cap by
-  // elasticPrefillShareBytes; ExpertStore only activates those chunks while
-  // PrefillArena is released during decode.
-  if (in.compactSpillSharing && in.elasticPrefillShareBytes && experts.automatic && plan.expertBytes &&
-      plan.expertBytes < experts.all) {
+  // Zero-sum elastic sharing of idle prefill buffers (~462 MiB during decode)
+  // and idle KV-spill reader memory (hot block cache / history staging,
+  // 371-487 MiB while no request is spilling): keep the guaranteed floor at
+  // the spill/prefill-safe size while extending the deferred elastic cap;
+  // ExpertStore only activates these chunks when Runtime lends them and
+  // returns them before prefill or spill allocates.
+  const uint64_t idleSpillShareBytes = (in.compactSpillSharing && spill.enabled) ? spill.readerBytes() : 0;
+  const uint64_t deferredShareBytes =
+      (in.compactSpillSharing ? in.elasticPrefillShareBytes : 0) + idleSpillShareBytes;
+  if (deferredShareBytes && experts.automatic && plan.expertBytes && plan.expertBytes < experts.all) {
     const uint64_t prevCap = plan.expertBytes;
     const uint64_t floorBytes = plan.expertFloorBytes ? plan.expertFloorBytes : plan.expertBytes;
-    const uint64_t newCap = std::min(experts.all, prevCap + in.elasticPrefillShareBytes);
+    const uint64_t newCap = std::min(experts.all, prevCap + deferredShareBytes);
     if (newCap > prevCap) {
       plan.expertFloorBytes = floorBytes;
       plan.expertBytes = newCap;

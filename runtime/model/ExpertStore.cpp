@@ -2332,7 +2332,7 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
       impl.counters.slotBytes.push_back(detail::expertSlotGroup(slotPlanes).bytes /
                                         detail::expertSlotGroup(slotPlanes).slots);
     const uint64_t chunkBytes =
-        options.deferredCapBytes ? std::min(options.elasticChunkBytes, uint64_t{48ULL << 20}) : options.elasticChunkBytes;
+        options.deferredCapBytes ? std::min(options.elasticChunkBytes, uint64_t{32ULL << 20}) : options.elasticChunkBytes;
     size.chunkLayout = size.streams ? streamedExpertChunkLayout(slotPlanes, size.slots, floorSlots, shape.experts,
                                                                 largest, chunkBytes, options.floorShare)
                                     : wholeExpertChunkLayout(slotPlanes, size.slots, largest);
@@ -2439,13 +2439,13 @@ uint32_t ExpertStore::storeCycleRows() const noexcept { return impl_->cycleRows;
 uint32_t ExpertStore::prefillGroupChunks() const noexcept { return impl_->prefillGroupChunks; }
 uint64_t ExpertStore::deferredCapBytes() const noexcept { return impl_->deferredCapBytes; }
 
-void ExpertStore::borrowBudget(uint64_t bytes) {
+uint64_t ExpertStore::borrowBudget(uint64_t bytes, std::string_view source) {
   std::lock_guard lock(impl_->mutex);
   Impl &impl = *impl_;
   if (!bytes || !impl.deferredCapBytes || impl.released || !impl.failure.empty() || impl.backend.commandInFlight())
-    return;
+    return 0;
   const uint64_t nextCap = std::min(impl.counters.capBytes, impl.activeCapBytes + bytes);
-  if (nextCap <= impl.activeCapBytes) return;
+  if (nextCap <= impl.activeCapBytes) return 0;
   impl.activeCapBytes = nextCap;
   // Strictly zero-sum: never grow by more bytes than the lender just released.
   const uint64_t maxLiveBytes = std::min(impl.activeCapBytes, impl.counters.liveBytes + bytes);
@@ -2467,9 +2467,10 @@ void ExpertStore::borrowBudget(uint64_t bytes) {
   impl.publish();
   if (grownChunks) {
     logLine("Expert store borrowed ", grownBytes >> 20, " MiB (", grownChunks,
-            grownChunks == 1 ? " chunk" : " chunks", ") from idle prefill arena for decode; ",
+            grownChunks == 1 ? " chunk" : " chunks", ") from ", source, "; ",
             impl.counters.chunks, " of ", impl.counters.capChunks, " chunks hold ", impl.counters.slots, " slots.");
   }
+  return grownBytes;
 }
 
 void ExpertStore::returnBudget(uint64_t bytes) {
@@ -2714,7 +2715,10 @@ uint64_t ExpertStore::releaseAboveFloor() {
   Impl &impl = *impl_;
   if (!impl.mayShrink()) return 0;
   const uint32_t index = impl.shrinkingSize();
-  return index == kNoSlot ? 0 : impl.shrink(index, impl.sizes[index].chunks.liveChunks() - 1);
+  if (index == kNoSlot) return 0;
+  const uint64_t released = impl.shrink(index, impl.sizes[index].chunks.liveChunks() - 1);
+  impl.borrowedBytes = impl.borrowedBytes > released ? impl.borrowedBytes - released : 0;
+  return released;
 }
 
 uint64_t ExpertStore::releaseToFloor() {
@@ -2726,6 +2730,7 @@ uint64_t ExpertStore::releaseToFloor() {
     if (const uint32_t floor = impl.sizes[index].chunkLayout.floorChunks;
         impl.sizes[index].chunks.liveChunks() > floor)
       bytes += impl.shrink(index, floor);
+  impl.borrowedBytes = impl.borrowedBytes > bytes ? impl.borrowedBytes - bytes : 0;
   return bytes;
 }
 
