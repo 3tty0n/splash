@@ -543,7 +543,7 @@ void Inkling2LoopTarget::addKvPathCommit(metal::CommandGraph &graph, kv::Layout 
 
 std::unique_ptr<QwenTarget> makeQwenTarget(const Inkling2LoopWeights &weights, const QwenTargetGeometry &geometry,
                                            metal::MetalBackend &backend, const ops::ExecutionPlans &operators,
-                                           uint32_t prefillChunks) {
+                                           uint32_t prefillChunks, metal::MetalBuffer) {
   return std::make_unique<Inkling2LoopTarget>(weights, geometry, backend, operators, prefillChunks);
 }
 

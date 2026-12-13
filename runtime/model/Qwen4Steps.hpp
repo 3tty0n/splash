@@ -106,7 +106,7 @@ class Qwen4Steps final {
 public:
   // Scratch for prefill commands of up to `prefillChunks` chunks.
   Qwen4Steps(const Qwen4ExpWeights &weights, const QwenTargetGeometry &geometry, metal::MetalBackend &backend,
-             uint32_t prefillChunks);
+             uint32_t prefillChunks, metal::MetalBuffer prefillTransient = {});
   // The scratch of a target whose streamed table's rows are `tableRowBytes`
   // each (zero: the table loads), and with a loop adapter's when `looped`.
   [[nodiscard]] static QwenTargetScratchBytes scratchBytes(const QwenTargetGeometry &geometry, uint64_t tableRowBytes,
@@ -169,6 +169,7 @@ private:
     uint64_t fixedBytes;
     bool carried;
     uint64_t offset;
+    bool transient = false;
   };
 
   // Stages from `store` the rows, of rowBytes each, of the first `count` row
@@ -193,6 +194,7 @@ private:
   // decodeBlocksOffset_ and the tokens before its rows from byte
   // decodePriorOffset_.
   metal::MetalBuffer prefill_;
+  metal::MetalBuffer prefillTransient_;
   metal::MetalBuffer decode_;
   std::vector<Placed> prefillTensors_;
   std::vector<Placed> decodeTensors_;

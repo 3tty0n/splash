@@ -350,7 +350,8 @@ struct Qwen4ExpWeights final : QwenTargetWeightsBase {
                                                          const QwenTargetGeometry &geometry,
                                                          metal::MetalBackend &backend,
                                                          const ops::ExecutionPlans &operators,
-                                                         uint32_t prefillChunks);
+                                                         uint32_t prefillChunks,
+                                                         metal::MetalBuffer prefillTransient = {});
 [[nodiscard]] QwenTargetScratchBytes qwenTargetScratchBytes(const Qwen4ExpLayout &layout,
                                                             const QwenTargetGeometry &geometry,
                                                             uint32_t prefillChunks, uint64_t tableRowBytes);

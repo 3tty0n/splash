@@ -98,9 +98,9 @@ void addStreamCapture(metal::CommandGraph &graph, const QwenTargetGeometry &geom
 
 Qwen4ExpTarget::Qwen4ExpTarget(const Qwen4ExpWeights &weights, const QwenTargetGeometry &geometry,
                                metal::MetalBackend &backend, const ops::ExecutionPlans &operators,
-                               uint32_t prefillChunks)
+                               uint32_t prefillChunks, metal::MetalBuffer prefillTransient)
     : QwenTarget(weights, geometry, backend, operators), weights_(weights),
-      steps_(weights, geometry_, backend, prefillChunks) {
+      steps_(weights, geometry_, backend, prefillChunks, std::move(prefillTransient)) {
   static_assert(Qwen4ExpLayout{}.relativeAttention().empty(),
                 "the layout states the attention its target's layers run");
   const LayerLoop loop = weights.layout.loop();
@@ -648,8 +648,9 @@ void includeFamilyProjections(QwenTargetGeometry &geometry, const Qwen4ExpWeight
 
 std::unique_ptr<QwenTarget> makeQwenTarget(const Qwen4ExpWeights &weights, const QwenTargetGeometry &geometry,
                                            metal::MetalBackend &backend, const ops::ExecutionPlans &operators,
-                                           uint32_t prefillChunks) {
-  return std::make_unique<Qwen4ExpTarget>(weights, geometry, backend, operators, prefillChunks);
+                                           uint32_t prefillChunks, metal::MetalBuffer prefillTransient) {
+  return std::make_unique<Qwen4ExpTarget>(weights, geometry, backend, operators, prefillChunks,
+                                          std::move(prefillTransient));
 }
 
 QwenTargetScratchBytes qwenTargetScratchBytes(const Qwen4ExpLayout &layout, const QwenTargetGeometry &geometry,

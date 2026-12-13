@@ -396,6 +396,7 @@ static_assert([] {
 struct TargetArenaLayout final {
   std::array<uint64_t, targetTensorCount> sizes{};
   std::array<uint64_t, targetTensorCount> offsets{};
+  uint64_t carried = 0;
   uint64_t bytes = 0;
 };
 
@@ -421,6 +422,7 @@ struct TargetArenaLayout final {
     cursor = checkedAdd(cursor, alignUp(layout.sizes[index]), "target arena");
     total = std::max(total, cursor);
   }
+  layout.carried = carried;
   layout.bytes = total;
   return layout;
 }
@@ -544,6 +546,19 @@ constexpr uint32_t prefillTensorCount =
   }
 }
 
+// Draft context prefill tensors only run in addDraftContext after all target
+// layers finish, so they safely overlay TargetArena's transient phase region.
+[[nodiscard]] constexpr bool prefillDraftContextTensor(PrefillTensor tensor) noexcept {
+  switch (tensor) {
+  case PrefillTensor::ContextProjected:
+  case PrefillTensor::ContextHidden:
+  case PrefillTensor::ContextKv:
+    return true;
+  default:
+    return false;
+  }
+}
+
 // The target step tensors' shape of a runtime's prompt commands: its
 // prefill group's chunks of kPrefillRows rows.
 [[nodiscard]] TargetRows prefillTargetRows(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators);
@@ -569,8 +584,20 @@ public:
         base_(backend.allocateBuffer(bytes_, metal::BufferStorage::Shared, "qwen-shared-prefill")),
         target_(backend, base_, 0, geometry.target, prefillTargetRows(geometry, operators)) {
     const auto sizes = prefillTensorBytes(geometry, operators);
-    uint64_t cursor = TargetArena::bytes(geometry.target, target_.shape());
+    const TargetArenaLayout targetLayout = targetArenaLayout(geometry.target, target_.shape());
+    uint64_t draftCursor = targetLayout.carried;
     for (uint32_t index = 0; index < sizes.size(); ++index) {
+      if (!prefillDraftContextTensor(static_cast<PrefillTensor>(index))) continue;
+      if (sizes[index]) tensors_[index] = backend.view(base_, draftCursor, sizes[index]);
+      draftCursor += alignUp(sizes[index]);
+    }
+    const uint64_t scratchEnd =
+        checkedAdd(targetLayout.carried, geometry.targetScratch.prefillTransient, "prefill arena");
+    uint64_t cursor = std::max({targetLayout.bytes, draftCursor, scratchEnd});
+    if (cursor > targetLayout.carried)
+      transientRegion_ = backend.view(base_, targetLayout.carried, cursor - targetLayout.carried);
+    for (uint32_t index = 0; index < sizes.size(); ++index) {
+      if (prefillDraftContextTensor(static_cast<PrefillTensor>(index))) continue;
       if (sizes[index]) {
         tensors_[index] = backend.view(base_, cursor, sizes[index]);
         if (chunks_ > 1 && prefillGroupTensor(static_cast<PrefillTensor>(index)))
@@ -614,6 +641,9 @@ public:
     return tensors_[index];
   }
   [[nodiscard]] uint32_t chunks() const noexcept { return chunks_; }
+  // Shared transient region overlaying TargetArena's phase scratch; safe for
+  // family-specific prefill scratch whose execution is disjoint from mixer/FFN phases.
+  [[nodiscard]] metal::MetalBuffer transientRegion() const { return transientRegion_; }
   // A group's scratch cell (PrefillTensor::GroupCell), whose views are empty
   // when cells have no bytes; null without groups. Its layers share one
   // layer's state, as a state passes from a chunk to the next within the
@@ -631,6 +661,7 @@ private:
   uint32_t chunks_ = 1;
   metal::MetalBuffer base_;
   TargetArena target_;
+  metal::MetalBuffer transientRegion_;
   std::array<metal::MetalBuffer, prefillTensorCount> tensors_{};
   std::array<std::vector<metal::MetalBuffer>, prefillTensorCount> chunkViews_{};
   std::optional<GdnParityBuffers> groupCell_;

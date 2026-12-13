@@ -595,15 +595,18 @@ private:
 template <class Layout, class Layer>
 std::unique_ptr<QwenTarget> makeQwenTarget(const QwenTargetWeights<Layout, Layer> &weights,
                                            const QwenTargetGeometry &geometry, metal::MetalBackend &backend,
-                                           const ops::ExecutionPlans &operators, uint32_t) {
+                                           const ops::ExecutionPlans &operators, uint32_t, metal::MetalBuffer) {
   return std::make_unique<Qwen3_5Target<Layout, Layer>>(weights, geometry, backend, operators);
 }
 
 template std::unique_ptr<QwenTarget> makeQwenTarget(const Qwen3_8Weights &, const QwenTargetGeometry &,
-                                                    metal::MetalBackend &, const ops::ExecutionPlans &, uint32_t);
+                                                    metal::MetalBackend &, const ops::ExecutionPlans &, uint32_t,
+                                                    metal::MetalBuffer);
 template std::unique_ptr<QwenTarget> makeQwenTarget(const Qwen3_6MoeWeights &, const QwenTargetGeometry &,
-                                                    metal::MetalBackend &, const ops::ExecutionPlans &, uint32_t);
+                                                    metal::MetalBackend &, const ops::ExecutionPlans &, uint32_t,
+                                                    metal::MetalBuffer);
 template std::unique_ptr<QwenTarget> makeQwenTarget(const FlintWeights &, const QwenTargetGeometry &,
-                                                    metal::MetalBackend &, const ops::ExecutionPlans &, uint32_t);
+                                                    metal::MetalBackend &, const ops::ExecutionPlans &, uint32_t,
+                                                    metal::MetalBuffer);
 
 } // namespace splash::model
