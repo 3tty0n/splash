@@ -2444,11 +2444,10 @@ uint64_t ExpertStore::borrowBudget(uint64_t bytes, std::string_view source) {
   Impl &impl = *impl_;
   if (!bytes || !impl.deferredCapBytes || impl.released || !impl.failure.empty() || impl.backend.commandInFlight())
     return 0;
-  const uint64_t nextCap = std::min(impl.counters.capBytes, impl.activeCapBytes + bytes);
-  if (nextCap <= impl.activeCapBytes) return 0;
-  impl.activeCapBytes = nextCap;
+  impl.activeCapBytes = std::min(impl.counters.capBytes, impl.activeCapBytes + bytes);
   // Strictly zero-sum: never grow by more bytes than the lender just released.
   const uint64_t maxLiveBytes = std::min(impl.activeCapBytes, impl.counters.liveBytes + bytes);
+  if (maxLiveBytes <= impl.counters.liveBytes) return 0;
   const metal::AllocationAdmission directAdmit = [](uint64_t, const std::function<void()> &allocate) {
     allocate();
     return metal::AllocationResult{};

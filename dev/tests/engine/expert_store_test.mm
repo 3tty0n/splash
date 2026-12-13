@@ -2058,6 +2058,25 @@ int streamedDeferredBorrowReturn(MetalBackend &backend, const MoeShape &shape, c
     if (runWeights(backend, streamed[block], b, step) != want || !slotsHoldTheirExperts(m, streamed[block], b, step.plan))
       fail("decode output mismatch after returnBudget");
   }
+  // Mixed elastic + deferred cap (like >256K contexts): first borrow saturates
+  // activeCapBytes to capBytes while liveBytes is still below capBytes; second
+  // borrow must still grow into the remaining cap, and both returns must reach floor.
+  const uint64_t realElastic = initial.capBytes - initial.floorBytes;
+  ExpertStoreOptions mixedOptions = options;
+  mixedOptions.deferredCapBytes = realElastic / 2;
+  ExpertStore mixedStore(backend, file.blocks, shape, mixedOptions);
+  const ExpertStoreStats mixedInit = mixedStore.stats();
+  const uint64_t mixedFirst = mixedStore.borrowBudget(mixedStore.deferredCapBytes(), "test idle spill+extra");
+  const ExpertStoreStats mixedMid = mixedStore.stats();
+  const uint64_t mixedSecond = mixedStore.borrowBudget(realElastic - mixedStore.deferredCapBytes(), "test prefill");
+  const ExpertStoreStats mixedFull = mixedStore.stats();
+  if (!mixedFirst || !mixedSecond || mixedFull.liveBytes != mixedMid.liveBytes + mixedSecond ||
+      mixedFull.liveBytes > mixedFull.capBytes)
+    fail("mixed elastic+deferred second borrowBudget failed after activeCapBytes reached capBytes");
+  mixedStore.returnBudget(mixedSecond);
+  mixedStore.returnBudget(mixedFirst);
+  if (mixedStore.stats().liveBytes != mixedInit.floorBytes)
+    fail("mixed elastic+deferred returnBudget did not shrink back to floor");
   printf("streamed deferred borrow/return (%llu -> %llu -> %llu KiB): %s\n",
          (unsigned long long)(initial.liveBytes >> 10), (unsigned long long)(afterFull.liveBytes >> 10),
          (unsigned long long)(afterReturn.liveBytes >> 10), failures ? "FAIL" : "ok");

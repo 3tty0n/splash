@@ -157,6 +157,8 @@ struct RuntimeContext final {
   // Whether its context may reach sharded selection, as its start's plan
   // holds it (QwenTargetGeometry::shardedSelection).
   bool shardedSelection = true;
+  // Maximum Metal allocation bytes permitted by the engine's hard budget.
+  uint64_t metalBudgetBytes = 0;
 };
 
 // What the step costs a start's decode warmups measure follow

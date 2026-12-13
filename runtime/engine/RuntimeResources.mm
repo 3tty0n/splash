@@ -1651,7 +1651,11 @@ model::RuntimeContext RuntimeResources::modelContext() {
           historyStream_.get(), verifyRows_, [key](uint32_t lanes) { return ane::recall(key + std::to_string(lanes)); },
           [key](uint32_t lanes, std::string_view line) { ane::remember(key + std::to_string(lanes), line); },
           [key](uint32_t lanes) { ane::forget(key + std::to_string(lanes)); },
-          memoryPlan_.breakdown().maximumBatchWidth, memoryPlan_.model().footprint.runtime.shardedSelection};
+          memoryPlan_.breakdown().maximumBatchWidth, memoryPlan_.model().footprint.runtime.shardedSelection,
+          saturatingSubtract(memoryPlan_.breakdown().hardBudgetBytes,
+                             memoryPlan_.breakdown().pipelineReserveBytes +
+                                 memoryPlan_.breakdown().runtimeOverheadReserveBytes +
+                                 memoryPlan_.breakdown().streamedTableBytes)};
 }
 
 EngineSpillConfig RuntimeResources::spillConfig() const noexcept {
