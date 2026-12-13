@@ -293,8 +293,15 @@ StreamedMemoryResult planParts(const StreamedMemoryInputs &in, const Part &exper
   // rounding leaves over.
   const auto allowance = [&](bool streaming) -> int64_t {
     const uint32_t floorBlocks = kvWindowFloorBlocks(layout, streaming ? in.groupPages : 0);
+    // When spilling is enabled, spill.floorBytes (minus the small always-held
+    // index runway and page tables) lives in the shared dynamic KV budget and
+    // already holds >=64K resident tokens while no request is spilling.
+    const uint64_t covered =
+        runwayBytes + (in.compactSpillSharing && spill.enabled
+                           ? saturatingSubtract(spill.floorBytes, spill.heldBytes())
+                           : 0);
     return static_cast<int64_t>(
-        saturatingSubtract(kvPagesCost(layout, allowancePages(streaming), floorBlocks), runwayBytes));
+        saturatingSubtract(kvPagesCost(layout, allowancePages(streaming), floorBlocks), covered));
   };
   const int64_t tableShare =
       table.automatic
@@ -328,6 +335,35 @@ StreamedMemoryResult planParts(const StreamedMemoryInputs &in, const Part &exper
   // (expertFloorShare; model::ExpertStoreOptions).
   plan.expertFloorBytes = experts.sized ? experts.charged : 0;
   plan.expertFloorShare = experts.sized ? 1.0 : expertFloorShare(spill.enabled);
+  // For >256K contexts on tight-host compact streaming (e.g., 512K or 1M),
+  // keep the full 512K/1M spill floor as the expert store's guaranteed floor
+  // while letting its elastic cap grow into the unused >256K spill headroom
+  // (which MemoryLedger reclaims via ExpertStore::release() in ~1 ms whenever
+  // an actual >256K request spills).
+  constexpr uint32_t kElasticSpillBaseTokens = 262'144;
+  if (in.compactSpillSharing && spill.enabled && experts.automatic && plan.expertBytes &&
+      plan.expertBytes < experts.all && spill.floorTokens > kElasticSpillBaseTokens && in.sparseKv) {
+    const SpillFloors sf{
+        .in = in,
+        .geometry = {.fullPageBytes = layout.bytesPerModelPage(),
+                     .indexPageBytes = layout.indexBytesPerModelPage(),
+                     .densePages = spill.densePages,
+                     .windowPages = spill.windowPages,
+                     .groupPages = spill.groupPages},
+        .hotFloorBytes = spill.hotFloorBytes,
+        .indexRunwayBytes = spill.indexRunwayBytes};
+    const uint64_t baseSpillBytes = sf.bytes(kElasticSpillBaseTokens, spill.stagingBuffers);
+    const uint64_t extraSpillBytes = saturatingSubtract(spill.floorBytes, baseSpillBytes);
+    if (extraSpillBytes) {
+      const uint64_t floorBytes = plan.expertBytes;
+      const uint64_t capBytes = std::min(experts.all, floorBytes + extraSpillBytes);
+      if (capBytes > floorBytes) {
+        plan.expertFloorBytes = floorBytes;
+        plan.expertBytes = capBytes;
+        plan.expertFloorShare = static_cast<double>(floorBytes) / static_cast<double>(capBytes);
+      }
+    }
+  }
   plan.tableBytes = table.streams ? table.charged : 0;
   if (table.automatic) {
     const uint64_t take =

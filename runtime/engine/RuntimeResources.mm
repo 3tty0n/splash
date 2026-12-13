@@ -896,7 +896,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
          .activeLimitBytes = activeLimitBytes,
          .cachedStateBytes = stateBytes,
          .groupPages = groupPages,
-         .lanes = lanes});
+         .lanes = lanes,
+         .compactSpillSharing = compactStreaming});
   };
   // The plan of the parts as configured, which sizes their stores.
   const auto sizingPlan = [&](uint64_t stagingBytes) {
@@ -1138,8 +1139,13 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
       return storeBytes ? StreamedSetting{StreamedSetting::Mode::Loaded, storeBytes}
                         : StreamedSetting{StreamedSetting::Mode::Off, 0};
     };
+    // When elastic >256K spill headroom is enabled (expertFloorBytes < expertMemoryBytes),
+    // the guaranteed floor holds the full 512K/1M spill plan while chunks above the floor
+    // are accounted via hostHeldBackBytes and released on demand by MemoryLedger.
+    const uint64_t spillCheckedExperts =
+        loadOptions.expertFloorBytes ? loadOptions.expertFloorBytes : loadOptions.expertMemoryBytes;
     const StreamedMemoryResult streamed = streamedPlan(
-        asLoaded(loadOptions.expertMemoryBytes), asLoaded(loadOptions.streamedTableBytes),
+        asLoaded(spillCheckedExperts), asLoaded(loadOptions.streamedTableBytes),
         stagingBytes, aneFfnBytes);
     ModelMemoryFootprint footprint{
         loaded.targetActualAllocatedBytes(),

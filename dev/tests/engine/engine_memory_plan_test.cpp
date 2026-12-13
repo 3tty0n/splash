@@ -1544,6 +1544,23 @@ void testDeviceValidationMessageNamesWhatTheMacHas() {
           "an older macOS was not named against the macOS required");
 }
 
+void testCompactSpillSharingReclaimsAllowanceAndElasticHeadroom() {
+  StreamedMemoryInputs base = kFlashNext.inputs(kM6);
+  base.windowTokens = 1'048'576;
+  base.requestedContextTokens = 1'048'576;
+  base.activeLimitBytes = 16 * kGiB;
+  const StreamedMemoryPlan standard = requirePlan(base);
+  StreamedMemoryInputs compact = base;
+  compact.compactSpillSharing = true;
+  const StreamedMemoryPlan shared = requirePlan(compact);
+  require(shared.spill.enabled && shared.spill.floorTokens == 1'048'576,
+          "compactSpillSharing did not keep the 1M spilled context");
+  require(shared.expertFloorBytes > standard.expertBytes,
+          "compactSpillSharing did not reclaim double-counted 64K allowance for expert floor");
+  require(shared.expertBytes > shared.expertFloorBytes && shared.expertFloorShare < 1.0,
+          "compactSpillSharing did not add elastic expert cap for >256K spill headroom");
+}
+
 int main() {
   try {
     testUnifiedElasticBudget();
@@ -1590,6 +1607,7 @@ int main() {
     testDeviceValidationNamesTheMacosFloor();
     testDeviceValidationNamesTheThreadgroupWidth();
     testDeviceValidationMessageNamesWhatTheMacHas();
+    testCompactSpillSharingReclaimsAllowanceAndElasticHeadroom();
     std::cout << "elastic memory plan tests passed\n";
     return EXIT_SUCCESS;
   } catch (const std::exception &error) {
