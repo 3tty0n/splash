@@ -1908,6 +1908,90 @@ int streamedSourceChanges(const std::string &metallibPath, const MoeShape &shape
   return 0;
 }
 
+// Pre-repacked on-disk expert cache (PackedExpertCache): builds on first open,
+// shrinks staging vs classic mode, loads in a single host step per block (no
+// GPU repack), overlaps long prefill chunks directly into arena slots, survives
+// shrink/grow/release/restore, reopens cleanly on second store, and matches
+// resident experts bitwise.
+int streamedPackedCache(MetalBackend &backend, const MoeShape &shape, const std::filesystem::path &directory) {
+  struct EnvGuard final {
+    ~EnvGuard() {
+      ::unsetenv("SPLASH_PACKED_EXPERTS");
+      ::unsetenv("SPLASH_PACKED_EXPERTS_DIR");
+    }
+  } guard;
+  const Model m = makeModel(backend, shape, Q4K, true);
+  ExpertFile file(m, directory / "packed_experts.bin", false);
+  ::setenv("SPLASH_PACKED_EXPERTS", "off", 1);
+  const uint64_t classicFixed = ExpertStore::fixedBytes(file.blocks, shape);
+  const std::filesystem::path cacheDir = directory / "packed-cache";
+  ::setenv("SPLASH_PACKED_EXPERTS", "force", 1);
+  ::setenv("SPLASH_PACKED_EXPERTS_DIR", cacheDir.c_str(), 1);
+  const uint64_t packedFixed = ExpertStore::fixedBytes(file.blocks, shape);
+  if (!(packedFixed < classicFixed)) {
+    printf("  packed cache: fixedBytes %llu not smaller than classic %llu FAIL\n",
+           (unsigned long long)packedFixed, (unsigned long long)classicFixed);
+    return 1;
+  }
+  const uint64_t slots = 2 * shape.experts + 4;
+  int failures = 0;
+  for (int pass = 0; pass < 2; ++pass) {
+    ExpertStoreOptions opts = storeOptions(arenaBytes(m, slots) + kSpareBytes, file.blocks, shape);
+    opts.floorBytes = packedFixed + arenaBytes(m, shape.experts + 2);
+    opts.elasticChunkBytes = arenaBytes(m, std::max<uint32_t>(2, shape.experts / 2));
+    ExpertStore store(backend, file.blocks, shape, opts);
+    growToCap(store);
+    std::array<BlockMoeWeights, 2> streamed{m.weights, m.weights};
+    for (uint32_t block = 0; block < 2; ++block) store.bind(block, streamed[block]);
+    Buffers b;
+    const StepPlan plans[] = {decodeStep(shape, 1), decodeStep(shape, 4), prefillStep(shape, kMaximumRows),
+                              decodeStep(shape, 2), prefillStep(shape, 27)};
+    for (const StepPlan &step : plans) {
+      for (uint32_t block = 0; block < 2; ++block) {
+        if (block == 0 || !step.lanes) freshRows(backend, b, shape);
+        const std::vector<uint16_t> want = runWeights(backend, m.weights, b, step);
+        const std::vector<uint16_t> got = runWeights(backend, streamed[block], b, step);
+        if (got != want || !slotsHoldTheirExperts(m, streamed[block], b, step.plan)) {
+          printf("  packed cache pass %d rows=%u block=%u: output or slots differ FAIL\n", pass, step.plan.rows(),
+                 block);
+          ++failures;
+        }
+      }
+    }
+    const ExpertStoreStats st = store.stats();
+    for (size_t u = 0; u < 2; ++u) {
+      if (st.uses[u].pickup.count != st.uses[u].loads || st.uses[u].work.count != st.uses[u].loads) {
+        printf("  packed cache pass %d use %zu: expected 1 host step per load (%llu vs %llu) FAIL\n", pass, u,
+               (unsigned long long)st.uses[u].work.count, (unsigned long long)st.uses[u].loads);
+        ++failures;
+      }
+    }
+    if (pass == 0) {
+      static_cast<void>(store.releaseAboveFloor());
+      growToCap(store);
+      store.release();
+      const auto admit = [](uint64_t, const std::function<void()> &fn) {
+        fn();
+        return splash::metal::AllocationResult{};
+      };
+      require(store.restore(admit), "packed cache restore");
+      growToCap(store);
+      freshRows(backend, b, shape);
+      const StepPlan step = decodeStep(shape, 2);
+      const std::vector<uint16_t> want = runWeights(backend, m.weights, b, step);
+      const std::vector<uint16_t> got = runWeights(backend, streamed[0], b, step);
+      if (got != want || !slotsHoldTheirExperts(m, streamed[0], b, step.plan)) {
+        printf("  packed cache post-restore: output or slots differ FAIL\n");
+        ++failures;
+      }
+    }
+  }
+  printf("streamed packed cache (build + reopen + direct-ahead + shrink/restore, staging %llu -> %llu KiB): %s\n",
+         (unsigned long long)(classicFixed >> 10), (unsigned long long)(packedFixed >> 10),
+         failures ? "FAIL" : "ok");
+  return failures;
+}
+
 } // namespace
 
 int main(int argc, const char *argv[]) {
@@ -1939,7 +2023,8 @@ int main(int argc, const char *argv[]) {
                     streamedStartsAtItsFloor(backend, shape, directory.path()) +
                     streamedSkippedLoadAfterShrink(argv[1], shape, directory.path()) +
                     streamedChunkLimit(backend, shape, directory.path()) +
-                    streamedSourceChanges(argv[1], shape, directory.path());
+                    streamedSourceChanges(argv[1], shape, directory.path()) +
+                    streamedPackedCache(backend, shape, directory.path());
       }
       printf("%u experts, top %u, hidden %u, %u wide:\n", kFlashNextExperts.experts, kFlashNextExperts.expertsPerToken,
              kFlashNextExperts.hiddenSize, kFlashNextExperts.expertIntermediateSize);

@@ -985,11 +985,11 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
       compactStreaming = true;
       expertCycleRows = 16u;
       prefillGroupChunks = 2u;
-      // Measured unclassified Metal + pipeline overhead on 1-lane streamed Qwen4 is ~25 MiB;
-      // 96 + 160 = 256 MiB keeps >10x safety headroom (verified by MemoryAudit) while
-      // reclaiming 512 MiB for resident MoE expert slots.
-      pipelineReserveBytes = 96ULL << 20;
-      runtimeOverheadReserveBytes = 160ULL << 20;
+      // Measured unclassified Metal + pipeline overhead on 1-lane streamed Qwen4 is 6-25 MiB;
+      // 48 + 80 = 128 MiB keeps >5x-20x safety headroom (verified by MemoryAudit) while
+      // reclaiming 640 MiB (vs default 768 MiB) for resident MoE expert slots.
+      pipelineReserveBytes = 48ULL << 20;
+      runtimeOverheadReserveBytes = 80ULL << 20;
       groupPages = prefillGroupChunks * model::ExecutionLimits::prefillTokenBudget / kv::kPageTokens;
       streamable = model::streamableWeights(config.modelRoot, config.model,
                                             {.streamExperts = true,
