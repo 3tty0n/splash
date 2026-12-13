@@ -1411,6 +1411,24 @@ struct Runtime::Impl {
   // A command keeps every rule of the commands the runtime runs
   // (commandViolation), checked before anything of it is encoded or
   // written: std::invalid_argument names the first it breaks.
+  void ensurePrefillArenaLive() {
+    if (!prefillArena->released()) return;
+    const uint64_t lent = prefillArena->releasableBytes() + targetModel->releasablePrefillScratchBytes();
+    if (ExpertStore *store = model.expertStore()) store->returnBudget(lent);
+    prefillArena->restore(backend);
+    targetModel->restorePrefillScratch();
+  }
+
+  void releasePrefillForDecode() {
+    if (prefillArena->released() || backend.commandInFlight()) return;
+    ExpertStore *store = model.expertStore();
+    if (!store || !store->deferredCapBytes()) return;
+    const uint64_t lent = prefillArena->releasableBytes() + targetModel->releasablePrefillScratchBytes();
+    prefillArena->release(backend);
+    targetModel->releasePrefillScratch();
+    store->borrowBudget(lent);
+  }
+
   void requireCommand(const BatchPlan &plan, std::span<const ModelBatchItem> items) const {
     if (const std::optional<std::string_view> broken = commandViolation(limits, plan, items))
       throw std::invalid_argument(std::string(*broken));
@@ -3924,8 +3942,10 @@ Runtime::submit(const BatchPlan &plan, std::span<const ModelBatchItem> items,
   impl_->releaseLeftStaging();
   switch (plan.kind) {
   case WorkKind::Prefill:
+    impl_->ensurePrefillArenaLive();
     return prefillAsync(plan, items, std::move(completion));
   case WorkKind::Decode:
+    impl_->releasePrefillForDecode();
     return decodeAsync(plan, items, std::move(completion));
   }
   throw std::logic_error("unknown model work kind");
@@ -3935,6 +3955,7 @@ std::unique_ptr<ModelBatchTicket>
 Runtime::prefillAsync(const BatchPlan &plan,
                       std::span<const ModelBatchItem> items,
                       std::function<void()> completion) {
+  impl_->ensurePrefillArenaLive();
   impl_->requireCommand(plan, items);
   validatePlan(plan, items, WorkKind::Prefill);
   if (plan.decodeStage != DecodeStage::Regular) {
@@ -5100,7 +5121,7 @@ WarmupStepResult Runtime::warmupCompositeStateRestore() {
 
 ModelMemoryActual Runtime::actualRuntimeMemory() const {
   const QwenTargetScratchBytes target = impl_->targetModel->allocatedScratchBytes();
-  return {impl_->states.actualAllocatedBytes(), impl_->prefillArena->bytes() + target.prefill,
+  return {impl_->states.actualAllocatedBytes(), impl_->prefillArena->liveBytes() + target.prefill,
           impl_->decodeArena->bytes() + target.decode, impl_->states.stagingBytes()};
 }
 
@@ -5110,6 +5131,7 @@ void Runtime::setAneFfn(ops::AneFfn *split) {
 }
 
 void Runtime::withPrefillFfn(const PrefillFfnUse &use) {
+  impl_->ensurePrefillArenaLive();
   const QwenTargetPrefillBuffers buffers = prefillBuffers(*impl_->prefillArena, 0);
   use(buffers.ffn(), buffers.hidden);
 }
@@ -5174,7 +5196,8 @@ ModelMemoryPlan memoryPlanOf(const ModelDescriptor &descriptor, ops::GdnStateFor
           tables,
           decodePageTableBytes(geometry, operators, geometry.target.kvLayout.blockPages()) - tables,
           geometry.target.shardedSelection,
-          plannedDecodeBytes(sharded, operators) - plannedDecodeBytes(geometry, operators)};
+          plannedDecodeBytes(sharded, operators) - plannedDecodeBytes(geometry, operators),
+          prefillReleasableBytes(geometry, operators) + geometry.targetScratch.prefill};
 }
 
 } // namespace

@@ -736,10 +736,10 @@ struct ExpertStore::Impl {
   [[nodiscard]] bool mayShrink() const {
     return !released && failure.empty() && pending.empty() && !backend.commandInFlight();
   }
-  [[nodiscard]] uint32_t growingSize() const noexcept;
+  [[nodiscard]] uint32_t growingSize(uint64_t maxLiveBytes = 0) const noexcept;
   // Gives size `index`'s live chunks from `live` on back (releaseAboveFloor,
   // releaseToFloor); returns their bytes.
-  uint64_t shrink(uint32_t index, uint32_t live);
+  uint64_t shrink(uint32_t index, uint32_t live, bool quiet = false);
   // Takes size `index`'s next chunk back under `admit`, its slots free.
   [[nodiscard]] metal::AllocationResult grow(uint32_t index, const metal::AllocationAdmission &admit);
   // The expert in slot `from` of `size` moves to its free slot `to`: its
@@ -761,6 +761,7 @@ struct ExpertStore::Impl {
   // store is released.
   void countLive();
   void publish();
+  void publishCounters();
 
   metal::MetalBackend &backend;
   const ops::MoeShape shape;
@@ -862,6 +863,33 @@ struct ExpertStore::Impl {
   ExpertStoreStats counters;
   // The staging and tables (fixedBytes), which counters' bytes count.
   uint64_t fixedBytes = 0;
+  // Cap bytes backed by releasable external memory (e.g. PrefillArena) and the
+  // currently active cap ceiling (capBytes - deferredCapBytes + borrowed).
+  uint64_t deferredCapBytes = 0;
+  uint64_t activeCapBytes = 0;
+  uint64_t borrowedBytes = 0;
+  // Reusable scratch buffers for loadPacked() to eliminate per-layer heap churn.
+  struct ReadyHit final {
+    uint32_t slot;
+    size_t idx;
+  };
+  struct InFlightHit final {
+    uint32_t expert;
+    uint32_t slot;
+    size_t idx;
+  };
+  struct DirectInFlight final {
+    uint32_t expert;
+    uint32_t slot;
+    size_t idx;
+  };
+  std::vector<ReadyHit> scratchReadyHits;
+  std::vector<InFlightHit> scratchInFlightHits;
+  std::vector<DirectInFlight> scratchDirectInFlight;
+  std::vector<std::pair<uint32_t, uint32_t>> scratchDemandMisses;
+  std::vector<std::pair<uint32_t, uint32_t>> scratchRetries;
+  std::vector<uint8_t> scratchDirectAdopted;
+  std::vector<uint32_t> scratchDirectIdxOf;
   mutable std::mutex statsMutex;
   ExpertStoreStats published;
   bool released = false;
@@ -1652,11 +1680,15 @@ uint32_t ExpertStore::Impl::shrinkingSize(std::span<const uint32_t> live) const 
   return chosen;
 }
 
-uint32_t ExpertStore::Impl::growingSize() const noexcept {
+uint32_t ExpertStore::Impl::growingSize(uint64_t maxLiveBytes) const noexcept {
+  const uint64_t capLimit = maxLiveBytes ? (activeCapBytes ? std::min(activeCapBytes, maxLiveBytes) : maxLiveBytes)
+                                         : activeCapBytes;
   uint32_t chosen = kNoSlot;
   for (uint32_t index = 0; index < sizes.size(); ++index) {
     const Size &size = sizes[index];
-    if (size.chunks.liveChunks() == size.chunks.chunks()) continue;
+    const uint32_t live = size.chunks.liveChunks();
+    if (live == size.chunks.chunks()) continue;
+    if (capLimit && counters.liveBytes + size.buffers[live].sizeBytes() > capLimit) continue;
     if (chosen == kNoSlot ||
         uint64_t{size.aboveFloor()} * sizes[chosen].slots < uint64_t{sizes[chosen].aboveFloor()} * size.slots)
       chosen = index;
@@ -1672,7 +1704,7 @@ uint32_t ExpertStore::Impl::growingSize() const noexcept {
 // by a load in flight could move under it, so no command is in flight, and
 // every command before succeeded (ExpertStore.hpp): no load is unfinished.
 // Logs a line with what moved and what the store holds after.
-uint64_t ExpertStore::Impl::shrink(uint32_t index, uint32_t live) {
+uint64_t ExpertStore::Impl::shrink(uint32_t index, uint32_t live, bool quiet) {
   // Only stop direct-to-arena read-ahead (which holds pre-claimed arena slots);
   // staged read-ahead writes into `staging` alone and safely survives a shrink.
   retireDirectAhead();
@@ -1703,10 +1735,11 @@ uint64_t ExpertStore::Impl::shrink(uint32_t index, uint32_t live) {
   countLive();
   const double took = millisecondsSince(started);
   publish();
-  logLine("Expert store gave back ", chunks - live == 1 ? "a chunk" : std::to_string(chunks - live) + " chunks",
-          " of ", bytes >> 20, " MiB while memory is short, in ", std::fixed, std::setprecision(1), took,
-          " ms: ", moved, " experts moved below ", chunks - live == 1 ? "it" : "them", " and ", evicted,
-          " evicted; ", counters.chunks, " of ", counters.capChunks, " chunks hold ", counters.slots, " slots.");
+  if (!quiet)
+    logLine("Expert store gave back ", chunks - live == 1 ? "a chunk" : std::to_string(chunks - live) + " chunks",
+            " of ", bytes >> 20, " MiB while memory is short, in ", std::fixed, std::setprecision(1), took,
+            " ms: ", moved, " experts moved below ", chunks - live == 1 ? "it" : "them", " and ", evicted,
+            " evicted; ", counters.chunks, " of ", counters.capChunks, " chunks hold ", counters.slots, " slots.");
   return bytes;
 }
 
@@ -1810,6 +1843,13 @@ void ExpertStore::Impl::publish() {
   const std::lock_guard lock(statsMutex);
   published = counters;
   published.failure = failure;
+}
+
+void ExpertStore::Impl::publishCounters() {
+  const std::lock_guard lock(statsMutex);
+  published.resident = counters.resident;
+  published.uses[0] = counters.uses[0];
+  published.uses[1] = counters.uses[1];
 }
 
 void ExpertStore::Impl::load(uint32_t index, LoadUse loadUse, uint32_t rows, bool predicted,
@@ -1931,11 +1971,10 @@ void ExpertStore::Impl::loadPacked(uint32_t index, LoadUse loadUse, uint32_t row
     // Detach matching direct-to-arena read-ahead state for this block.
     std::shared_ptr<SsdReaders::Batch> directBatch;
     std::vector<DirectEntry> directEntries;
-    std::vector<uint8_t> directAdopted;
     ExpertStoreStats::Use *directUse = nullptr;
     uint64_t directStride = 0;
-    std::vector<uint32_t> directIdxOf;
-    if (packedDirect.block == index) {
+    const bool hasDirect = packedDirect.block == index;
+    if (hasDirect) {
       directBatch = std::move(packedDirect.batch);
       directEntries = std::move(packedDirect.entries);
       directUse = packedDirect.use;
@@ -1943,9 +1982,10 @@ void ExpertStore::Impl::loadPacked(uint32_t index, LoadUse loadUse, uint32_t row
       packedDirect.counted.clear();
       packedDirect.block = kNoSlot;
       packedDirect.sizeIndex = kNoSlot;
-      directAdopted.assign(directEntries.size(), 0);
-      directIdxOf.assign(shape.experts, kNoSlot);
-      for (size_t i = 0; i < directEntries.size(); ++i) directIdxOf[directEntries[i].expert] = static_cast<uint32_t>(i);
+      scratchDirectAdopted.assign(directEntries.size(), 0);
+      scratchDirectIdxOf.assign(shape.experts, kNoSlot);
+      for (size_t i = 0; i < directEntries.size(); ++i)
+        scratchDirectIdxOf[directEntries[i].expert] = static_cast<uint32_t>(i);
     }
 
     // Route block `index`: touch resident slots and pin direct-ahead slots first,
@@ -1969,166 +2009,161 @@ void ExpertStore::Impl::loadPacked(uint32_t index, LoadUse loadUse, uint32_t row
         }
         pending.push_back({expert, kNoSlot});
       }
-    std::ranges::sort(pending);
+    ++use.loads;
 
-    struct DirectInFlight final {
-      uint32_t expert;
-      uint32_t slot;
-      size_t idx;
-    };
-    std::vector<DirectInFlight> directInFlight;
+    // Fast path: 0 misses and no active read-ahead state for this block.
+    if (!pending.empty() || hasDirect || packedAhead.batch) {
+      if (pending.size() > 1) std::ranges::sort(pending);
 
-    for (auto &[expert, slot] : pending) {
-      const uint32_t dIdx = directIdxOf.empty() ? kNoSlot : directIdxOf[expert];
-      if (dIdx != kNoSlot) {
-        directAdopted[dIdx] = 1;
-        slot = directEntries[dIdx].slot;
+      scratchDirectInFlight.clear();
+      for (auto &[expert, slot] : pending) {
+        const uint32_t dIdx = hasDirect ? scratchDirectIdxOf[expert] : kNoSlot;
+        if (dIdx != kNoSlot) {
+          scratchDirectAdopted[dIdx] = 1;
+          slot = directEntries[dIdx].slot;
+          size.ownerBlock[slot] = index;
+          size.ownerExpert[slot] = expert;
+          block.slot[expert] = slot;
+          table[expert] = loadTable[expert] = slot;
+          ++block.resident;
+          ++counters.resident;
+          const bool taken = directBatch && dIdx < directBatch->taken();
+          const bool ended = !taken || directBatch->ended(dIdx);
+          if (taken && ended && !directBatch->failed(dIdx)) {
+            if (directUse) {
+              directUse->readBytes += directStride;
+              ++directUse->readAhead;
+            }
+            ++use.prefetched;
+            waiting[expert] = 0; // Already resident directly in arena slot!
+          } else if (taken && !ended) {
+            waiting[expert] = 0;
+            scratchDirectInFlight.push_back({expert, slot, dIdx});
+          } else {
+            waiting[expert] = 1; // Slot already claimed; read as demand miss below.
+          }
+          continue;
+        }
+        slot = size.recycling.claim(uint64_t{index} << 32 | expert, serial, chunk);
+        evict(size, slot);
         size.ownerBlock[slot] = index;
         size.ownerExpert[slot] = expert;
         block.slot[expert] = slot;
         table[expert] = loadTable[expert] = slot;
+        waiting[expert] = 1;
         ++block.resident;
         ++counters.resident;
-        const bool taken = directBatch && dIdx < directBatch->taken();
-        const bool ended = !taken || directBatch->ended(dIdx);
-        if (taken && ended && !directBatch->failed(dIdx)) {
-          if (directUse) {
-            directUse->readBytes += directStride;
-            ++directUse->readAhead;
+      }
+      use.read += pending.size();
+
+      // Inspect staged decode read-ahead (packedAhead).
+      const uint8_t *stageBase = static_cast<const uint8_t *>(staging.contents());
+      const uint64_t maxStride = packed->maxExpertStride;
+      scratchReadyHits.clear();
+      scratchInFlightHits.clear();
+
+      const SsdReaders::Batch *batch = packedAhead.batch.get();
+      if (batch) {
+        for (size_t idx = 0; idx < packedAhead.experts.size(); ++idx) {
+          const uint32_t expert = packedAhead.experts[idx];
+          const bool taken = idx < batch->taken();
+          const bool ended = !taken || batch->ended(idx);
+          const bool routedHere = packedAhead.block == index && waiting[expert];
+          if (!routedHere) {
+            if (ended) countPackedAhead(idx);
+            continue;
           }
-          ++use.prefetched;
-          waiting[expert] = 0; // Already resident directly in arena slot!
-        } else if (taken && !ended) {
-          waiting[expert] = 0;
-          directInFlight.push_back({expert, slot, dIdx});
-        } else {
-          waiting[expert] = 1; // Slot already claimed; read as demand miss below.
-        }
-        continue;
-      }
-      slot = size.recycling.claim(uint64_t{index} << 32 | expert, serial, chunk);
-      evict(size, slot);
-      size.ownerBlock[slot] = index;
-      size.ownerExpert[slot] = expert;
-      block.slot[expert] = slot;
-      table[expert] = loadTable[expert] = slot;
-      waiting[expert] = 1;
-      ++block.resident;
-      ++counters.resident;
-    }
-    use.read += pending.size();
-    ++use.loads;
-
-    // Inspect staged decode read-ahead (packedAhead).
-    const uint8_t *stageBase = static_cast<const uint8_t *>(staging.contents());
-    const uint64_t maxStride = packed->maxExpertStride;
-    struct ReadyHit final {
-      uint32_t slot;
-      size_t idx;
-    };
-    struct InFlightHit final {
-      uint32_t expert;
-      uint32_t slot;
-      size_t idx;
-    };
-    std::vector<ReadyHit> readyHits;
-    std::vector<InFlightHit> inFlightHits;
-
-    const SsdReaders::Batch *batch = packedAhead.batch.get();
-    if (batch) {
-      for (size_t idx = 0; idx < packedAhead.experts.size(); ++idx) {
-        const uint32_t expert = packedAhead.experts[idx];
-        const bool taken = idx < batch->taken();
-        const bool ended = !taken || batch->ended(idx);
-        const bool routedHere = packedAhead.block == index && waiting[expert];
-        if (!routedHere) {
-          if (ended) countPackedAhead(idx);
-          continue;
-        }
-        const uint32_t slot = block.slot[expert];
-        if (taken && ended && !batch->failed(idx)) {
-          countPackedAhead(idx);
-          ++use.prefetched;
-          waiting[expert] = 0;
-          readyHits.push_back({slot, idx});
-        } else if (taken && !ended) {
-          waiting[expert] = 0;
-          inFlightHits.push_back({expert, slot, idx});
+          const uint32_t slot = block.slot[expert];
+          if (taken && ended && !batch->failed(idx)) {
+            countPackedAhead(idx);
+            ++use.prefetched;
+            waiting[expert] = 0;
+            scratchReadyHits.push_back({slot, idx});
+          } else if (taken && !ended) {
+            waiting[expert] = 0;
+            scratchInFlightHits.push_back({expert, slot, idx});
+          }
         }
       }
-    }
 
-    std::vector<std::pair<uint32_t, uint32_t>> demandMisses;
-    demandMisses.reserve(pending.size());
-    for (const auto &item : pending)
-      if (waiting[item.first]) demandMisses.push_back(item);
+      scratchDemandMisses.clear();
+      for (const auto &item : pending)
+        if (waiting[item.first]) scratchDemandMisses.push_back(item);
 
-    if (!demandMisses.empty()) {
-      readers->run(demandMisses.size(), [&](size_t task) {
-        const auto [expert, slot] = demandMisses[task];
+      if (scratchDemandMisses.size() == 1) {
+        // Direct single-miss read on the HostStepRunner thread avoids
+        // SsdReaders threadpool wakeup/join overhead.
+        const auto [expert, slot] = scratchDemandMisses[0];
         preadvSlot(size, slot, entry.blockOffset + uint64_t{expert} * entry.expertStride, entry.payloadBytes,
                    entry.expertStride);
-      });
-      use.readBytes += uint64_t{demandMisses.size()} * entry.expertStride;
-    }
-
-    for (const ReadyHit &hit : readyHits)
-      scatterPackedToSlot(size, hit.slot, stageBase + uint64_t{hit.idx} * maxStride);
-
-    std::vector<std::pair<uint32_t, uint32_t>> retries;
-    if (!inFlightHits.empty()) {
-      for (const InFlightHit &hit : inFlightHits) {
-        while (!batch->ended(hit.idx)) std::this_thread::yield();
-        countPackedAhead(hit.idx);
-        if (!batch->failed(hit.idx)) {
-          scatterPackedToSlot(size, hit.slot, stageBase + uint64_t{hit.idx} * maxStride);
-          ++use.prefetched;
-        } else {
-          retries.push_back({hit.expert, hit.slot});
-        }
+        use.readBytes += entry.expertStride;
+      } else if (!scratchDemandMisses.empty()) {
+        readers->run(scratchDemandMisses.size(), [&](size_t task) {
+          const auto [expert, slot] = scratchDemandMisses[task];
+          preadvSlot(size, slot, entry.blockOffset + uint64_t{expert} * entry.expertStride, entry.payloadBytes,
+                     entry.expertStride);
+        });
+        use.readBytes += uint64_t{scratchDemandMisses.size()} * entry.expertStride;
       }
-    }
-    if (!directInFlight.empty()) {
-      for (const DirectInFlight &hit : directInFlight) {
-        while (!directBatch->ended(hit.idx)) std::this_thread::yield();
-        if (!directBatch->failed(hit.idx)) {
-          if (directUse) {
-            directUse->readBytes += directStride;
-            ++directUse->readAhead;
-          }
-          ++use.prefetched;
-        } else {
-          retries.push_back({hit.expert, hit.slot});
-        }
-      }
-    }
-    if (!retries.empty()) {
-      readers->run(retries.size(), [&](size_t task) {
-        const auto [expert, slot] = retries[task];
-        preadvSlot(size, slot, entry.blockOffset + uint64_t{expert} * entry.expertStride, entry.payloadBytes,
-                   entry.expertStride);
-      });
-      use.readBytes += uint64_t{retries.size()} * entry.expertStride;
-    }
 
-    // Free any un-adopted direct-ahead slots (not routed in this block).
-    if (!directEntries.empty()) {
-      for (size_t i = 0; i < directEntries.size(); ++i) {
-        if (directAdopted[i]) continue;
-        if (directBatch && i < directBatch->taken()) {
-          while (!directBatch->ended(i)) std::this_thread::yield();
-          if (!directBatch->failed(i) && directUse) {
-            directUse->readBytes += directStride;
-            ++directUse->readAhead;
+      for (const ReadyHit &hit : scratchReadyHits)
+        scatterPackedToSlot(size, hit.slot, stageBase + uint64_t{hit.idx} * maxStride);
+
+      scratchRetries.clear();
+      if (!scratchInFlightHits.empty()) {
+        for (const InFlightHit &hit : scratchInFlightHits) {
+          while (!batch->ended(hit.idx)) std::this_thread::yield();
+          countPackedAhead(hit.idx);
+          if (!batch->failed(hit.idx)) {
+            scatterPackedToSlot(size, hit.slot, stageBase + uint64_t{hit.idx} * maxStride);
+            ++use.prefetched;
+          } else {
+            scratchRetries.push_back({hit.expert, hit.slot});
           }
         }
-        size.recycling.free(directEntries[i].slot);
       }
-      if (directBatch) readers->stop(*directBatch);
-    }
+      if (!scratchDirectInFlight.empty()) {
+        for (const DirectInFlight &hit : scratchDirectInFlight) {
+          while (!directBatch->ended(hit.idx)) std::this_thread::yield();
+          if (!directBatch->failed(hit.idx)) {
+            if (directUse) {
+              directUse->readBytes += directStride;
+              ++directUse->readAhead;
+            }
+            ++use.prefetched;
+          } else {
+            scratchRetries.push_back({hit.expert, hit.slot});
+          }
+        }
+      }
+      if (!scratchRetries.empty()) {
+        readers->run(scratchRetries.size(), [&](size_t task) {
+          const auto [expert, slot] = scratchRetries[task];
+          preadvSlot(size, slot, entry.blockOffset + uint64_t{expert} * entry.expertStride, entry.payloadBytes,
+                     entry.expertStride);
+        });
+        use.readBytes += uint64_t{scratchRetries.size()} * entry.expertStride;
+      }
 
-    for (const auto &[expert, slot] : pending) waiting[expert] = 0;
-    pending.clear();
+      // Free any un-adopted direct-ahead slots (not routed in this block).
+      if (!directEntries.empty()) {
+        for (size_t i = 0; i < directEntries.size(); ++i) {
+          if (scratchDirectAdopted[i]) continue;
+          if (directBatch && i < directBatch->taken()) {
+            while (!directBatch->ended(i)) std::this_thread::yield();
+            if (!directBatch->failed(i) && directUse) {
+              directUse->readBytes += directStride;
+              ++directUse->readAhead;
+            }
+          }
+          size.recycling.free(directEntries[i].slot);
+        }
+        if (directBatch) readers->stop(*directBatch);
+      }
+
+      for (const auto &[expert, slot] : pending) waiting[expert] = 0;
+      pending.clear();
+    }
     pendingBlock = kNoSlot;
     packedAhead.block = kNoSlot;
 
@@ -2191,7 +2226,7 @@ void ExpertStore::Impl::loadPacked(uint32_t index, LoadUse loadUse, uint32_t row
     publish();
     throw;
   }
-  publish();
+  publishCounters();
 }
 
 void ExpertStore::Impl::readBlockAhead(uint32_t index, LoadUse use) {
@@ -2296,8 +2331,10 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
     if (size.streams)
       impl.counters.slotBytes.push_back(detail::expertSlotGroup(slotPlanes).bytes /
                                         detail::expertSlotGroup(slotPlanes).slots);
+    const uint64_t chunkBytes =
+        options.deferredCapBytes ? std::min(options.elasticChunkBytes, uint64_t{48ULL << 20}) : options.elasticChunkBytes;
     size.chunkLayout = size.streams ? streamedExpertChunkLayout(slotPlanes, size.slots, floorSlots, shape.experts,
-                                                                largest, options.elasticChunkBytes, options.floorShare)
+                                                                largest, chunkBytes, options.floorShare)
                                     : wholeExpertChunkLayout(slotPlanes, size.slots, largest);
     const ExpertChunkLayout &chunks = size.chunkLayout;
     std::vector<metal::MetalBuffer> planes;
@@ -2359,9 +2396,20 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
   std::memset(impl.grid.contents(), 0, 4 * sizeof(uint32_t));
   impl.routedIn.assign(shape.experts, 0);
   impl.waiting.assign(shape.experts, 0);
+  impl.scratchReadyHits.reserve(shape.experts);
+  impl.scratchInFlightHits.reserve(shape.experts);
+  impl.scratchDirectInFlight.reserve(shape.experts);
+  impl.scratchDemandMisses.reserve(shape.experts);
+  impl.scratchRetries.reserve(shape.experts);
+  impl.scratchDirectAdopted.reserve(shape.experts);
+  impl.scratchDirectIdxOf.reserve(shape.experts);
   impl.fixedBytes = fixed;
   impl.counters.capBytes += fixed;
   impl.counters.floorBytes += fixed;
+  const uint64_t elasticBytes =
+      impl.counters.capBytes > impl.counters.floorBytes ? impl.counters.capBytes - impl.counters.floorBytes : 0;
+  impl.deferredCapBytes = std::min(options.deferredCapBytes, elasticBytes);
+  impl.activeCapBytes = impl.counters.capBytes - impl.deferredCapBytes;
   impl.counters.stagingBytes = impl.staging.sizeBytes();
   for (const Impl::Size &size : impl.sizes) {
     impl.counters.capChunks += size.chunkLayout.chunks;
@@ -2389,6 +2437,74 @@ ExpertStore::~ExpertStore() = default;
 uint32_t ExpertStore::cycleRows() noexcept { return kCycleRows; }
 uint32_t ExpertStore::storeCycleRows() const noexcept { return impl_->cycleRows; }
 uint32_t ExpertStore::prefillGroupChunks() const noexcept { return impl_->prefillGroupChunks; }
+uint64_t ExpertStore::deferredCapBytes() const noexcept { return impl_->deferredCapBytes; }
+
+void ExpertStore::borrowBudget(uint64_t bytes) {
+  std::lock_guard lock(impl_->mutex);
+  Impl &impl = *impl_;
+  if (!bytes || !impl.deferredCapBytes || impl.released || !impl.failure.empty() || impl.backend.commandInFlight())
+    return;
+  const uint64_t nextCap = std::min(impl.counters.capBytes, impl.activeCapBytes + bytes);
+  if (nextCap <= impl.activeCapBytes) return;
+  impl.activeCapBytes = nextCap;
+  // Strictly zero-sum: never grow by more bytes than the lender just released.
+  const uint64_t maxLiveBytes = std::min(impl.activeCapBytes, impl.counters.liveBytes + bytes);
+  const metal::AllocationAdmission directAdmit = [](uint64_t, const std::function<void()> &allocate) {
+    allocate();
+    return metal::AllocationResult{};
+  };
+  uint64_t grownBytes = 0;
+  uint32_t grownChunks = 0;
+  for (uint32_t index = impl.growingSize(maxLiveBytes); index != kNoSlot; index = impl.growingSize(maxLiveBytes)) {
+    const uint64_t chunkBytes = impl.sizes[index].buffers[impl.sizes[index].chunks.liveChunks()].sizeBytes();
+    if (!impl.grow(index, directAdmit)) break;
+    ++impl.counters.regrows;
+    ++grownChunks;
+    grownBytes += chunkBytes;
+    impl.countLive();
+  }
+  impl.borrowedBytes += grownBytes;
+  impl.publish();
+  if (grownChunks) {
+    logLine("Expert store borrowed ", grownBytes >> 20, " MiB (", grownChunks,
+            grownChunks == 1 ? " chunk" : " chunks", ") from idle prefill arena for decode; ",
+            impl.counters.chunks, " of ", impl.counters.capChunks, " chunks hold ", impl.counters.slots, " slots.");
+  }
+}
+
+void ExpertStore::returnBudget(uint64_t bytes) {
+  std::lock_guard lock(impl_->mutex);
+  Impl &impl = *impl_;
+  if (!bytes || !impl.deferredCapBytes) return;
+  const uint64_t baseCap = impl.counters.capBytes - impl.deferredCapBytes;
+  impl.activeCapBytes = impl.activeCapBytes > baseCap + bytes ? impl.activeCapBytes - bytes : baseCap;
+  const uint64_t toReturn = std::min(impl.borrowedBytes, bytes);
+  impl.borrowedBytes -= toReturn;
+  if (impl.released || !impl.failure.empty() || impl.backend.commandInFlight()) {
+    impl.publish();
+    return;
+  }
+  // Compute target live chunk counts across all sizes first so each size runs
+  // at most ONE compaction pass instead of shrinking one chunk at a time.
+  std::vector<uint32_t> targetLive;
+  targetLive.reserve(impl.sizes.size());
+  for (const Impl::Size &size : impl.sizes) targetLive.push_back(size.chunks.liveChunks());
+  uint64_t plannedReturn = 0;
+  uint64_t projectedLive = impl.counters.liveBytes;
+  while (plannedReturn < toReturn || projectedLive > impl.activeCapBytes) {
+    const uint32_t index = impl.shrinkingSize(targetLive);
+    if (index == kNoSlot) break;
+    const uint32_t nextLive = --targetLive[index];
+    const uint64_t chunkBytes = impl.sizes[index].buffers[nextLive].sizeBytes();
+    plannedReturn += chunkBytes;
+    projectedLive = projectedLive > chunkBytes ? projectedLive - chunkBytes : 0;
+  }
+  for (uint32_t index = 0; index < impl.sizes.size(); ++index) {
+    if (targetLive[index] < impl.sizes[index].chunks.liveChunks())
+      impl.shrink(index, targetLive[index], /*quiet=*/true);
+  }
+  impl.publish();
+}
 
 void ExpertStore::bind(uint32_t block, ops::BlockMoeWeights &weights) {
   Impl &impl = *impl_;

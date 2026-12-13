@@ -364,6 +364,22 @@ StreamedMemoryResult planParts(const StreamedMemoryInputs &in, const Part &exper
       }
     }
   }
+  // Zero-sum decode sharing of releasable PrefillArena bytes: keep the
+  // prefill-safe size as floorBytes while extending the elastic cap by
+  // elasticPrefillShareBytes; ExpertStore only activates those chunks while
+  // PrefillArena is released during decode.
+  if (in.compactSpillSharing && in.elasticPrefillShareBytes && experts.automatic && plan.expertBytes &&
+      plan.expertBytes < experts.all) {
+    const uint64_t prevCap = plan.expertBytes;
+    const uint64_t floorBytes = plan.expertFloorBytes ? plan.expertFloorBytes : plan.expertBytes;
+    const uint64_t newCap = std::min(experts.all, prevCap + in.elasticPrefillShareBytes);
+    if (newCap > prevCap) {
+      plan.expertFloorBytes = floorBytes;
+      plan.expertBytes = newCap;
+      plan.expertFloorShare = static_cast<double>(floorBytes) / static_cast<double>(newCap);
+      plan.expertDeferredCapBytes = newCap - prevCap;
+    }
+  }
   plan.tableBytes = table.streams ? table.charged : 0;
   if (table.automatic) {
     const uint64_t take =

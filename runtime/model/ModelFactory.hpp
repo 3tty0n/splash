@@ -60,6 +60,7 @@ struct ModelLoadOptions final {
   gguf::Float16Weights weights = gguf::Float16Weights::Published;
   uint32_t expertCycleRows = 0;
   uint32_t prefillGroupChunks = 0;
+  uint64_t expertDeferredCapBytes = 0;
 };
 
 struct LoadedModel final {

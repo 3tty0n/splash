@@ -864,6 +864,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   uint32_t prefillGroupChunks = model::kPrefillGroupChunks;
   uint64_t pipelineReserveBytes = model::kPipelineReserveBytes;
   uint64_t runtimeOverheadReserveBytes = model::kRuntimeOverheadReserveBytes;
+  uint64_t prefillReleasableBytes = 0;
   // The pages of a prefill group's rows.
   uint32_t groupPages =
       prefillGroupChunks * model::ExecutionLimits::prefillTokenBudget / kv::kPageTokens;
@@ -897,7 +898,9 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
          .cachedStateBytes = stateBytes,
          .groupPages = groupPages,
          .lanes = lanes,
-         .compactSpillSharing = compactStreaming});
+         .compactSpillSharing = compactStreaming,
+         .elasticPrefillShareBytes =
+             compactStreaming ? prefillReleasableBytes : 0});
   };
   // The plan of the parts as configured, which sizes their stores.
   const auto sizingPlan = [&](uint64_t stagingBytes) {
@@ -939,6 +942,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
       const auto arenas = [&](model::StreamedParts parts) {
         const model::ModelMemoryPlan streamed = model::plannedRuntimeMemory(
             config.model, target, operators, config.kvFormat, config.stateFormat, parts, lanes, sharded);
+        if (parts.experts) prefillReleasableBytes = streamed.sharedPrefillReleasableBytes;
         return streamed.sharedPrefillPlannedAllocatedBytes + streamed.sharedDecodePlannedAllocatedBytes;
       };
       for (const bool table : {false, true}) {
@@ -969,7 +973,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                                    .readers = readers,
                                    .weights = config.weights,
                                    .expertCycleRows = plan.expertBytes ? expertCycleRows : 0u,
-                                   .prefillGroupChunks = plan.expertBytes ? prefillGroupChunks : 0u};
+                                   .prefillGroupChunks = plan.expertBytes ? prefillGroupChunks : 0u,
+                                   .expertDeferredCapBytes = plan.expertDeferredCapBytes};
   };
   model::ModelLoadOptions loadOptions;
   // The room the stores' plan leaves cached states beside the K/V.
@@ -1196,7 +1201,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   const auto ready = [&] {
     if (const model::ExpertStore *store = loaded.expertStore()) {
       const model::ExpertStoreStats stats = store->stats();
-      hostHeldBackBytes = stats.capBytes - stats.liveBytes;
+      const uint64_t heldBack = stats.capBytes > stats.liveBytes ? stats.capBytes - stats.liveBytes : 0;
+      hostHeldBackBytes = heldBack > store->deferredCapBytes() ? heldBack - store->deferredCapBytes() : 0;
     }
     if (model::SparseRowStore *table = loaded.streamedTable())
       table->commit();

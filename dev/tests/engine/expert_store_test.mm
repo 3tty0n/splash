@@ -1992,6 +1992,72 @@ int streamedPackedCache(MetalBackend &backend, const MoeShape &shape, const std:
   return failures;
 }
 
+int streamedDeferredBorrowReturn(MetalBackend &backend, const MoeShape &shape, const std::filesystem::path &directory) {
+  if (shape.experts < 256) return 0;
+  const Model m = makeModel(backend, shape, Q5K, true);
+  ExpertFile file(m, directory / "deferred.bin");
+  const uint64_t cap = 2 * shape.experts - shape.experts / 8;
+  ExpertStoreOptions options = storeOptions(arenaBytes(m, cap) + kSpareBytes, file.blocks, shape);
+  options.elasticChunkBytes = arenaBytes(m, shape.experts / 8);
+  // Defer the entire elastic region above floor so growTowardCap() cannot activate it alone.
+  const uint64_t elasticEstimate = arenaBytes(m, cap - shape.experts);
+  options.deferredCapBytes = elasticEstimate;
+  int failures = 0;
+  const auto fail = [&](const std::string &what) {
+    printf("  deferred borrow/return %s FAIL\n", what.c_str());
+    ++failures;
+  };
+  ExpertStore store(backend, file.blocks, shape, options);
+  std::array<BlockMoeWeights, 2> streamed{m.weights, m.weights};
+  for (uint32_t block = 0; block < 2; ++block) store.bind(block, streamed[block]);
+  const ExpertStoreStats initial = store.stats();
+  if (!store.deferredCapBytes() || initial.liveBytes != initial.floorBytes || initial.growUnitBytes != 0)
+    fail("initial state did not block deferred growth");
+  // growTowardCap must remain a no-op while deferred budget is not borrowed.
+  const auto admitAll = [](uint64_t, const std::function<void()> &alloc) {
+    alloc();
+    return splash::metal::AllocationResult{};
+  };
+  static_cast<void>(store.growTowardCap(admitAll));
+  if (store.stats().liveBytes != initial.floorBytes) fail("growTowardCap grew past activeCapBytes");
+  // Borrow half of deferred budget: must grow strictly <= borrowed bytes.
+  const uint64_t half = store.deferredCapBytes() / 2;
+  store.borrowBudget(half);
+  const ExpertStoreStats afterHalf = store.stats();
+  if (afterHalf.liveBytes < initial.floorBytes || afterHalf.liveBytes - initial.floorBytes > half)
+    fail("partial borrowBudget exceeded strictly zero-sum lent bytes");
+  // Borrow remaining deferred budget up to full cap.
+  const uint64_t rest = store.deferredCapBytes() - half;
+  store.borrowBudget(rest);
+  const ExpertStoreStats afterFull = store.stats();
+  if (afterFull.liveBytes <= initial.floorBytes || afterFull.liveBytes > afterFull.capBytes)
+    fail("full borrowBudget did not grow deferred chunks within cap");
+  // Verify decode bitwise parity while borrowed.
+  Buffers b;
+  const StepPlan step = decodeStep(shape, 2);
+  for (uint32_t block = 0; block < 2; ++block) {
+    freshRows(backend, b, shape);
+    const std::vector<uint16_t> want = runWeights(backend, m.weights, b, step);
+    if (runWeights(backend, streamed[block], b, step) != want || !slotsHoldTheirExperts(m, streamed[block], b, step.plan))
+      fail("decode output mismatch while borrowed");
+  }
+  // Return full deferred budget: must shrink back to floor cleanly with parity.
+  store.returnBudget(store.deferredCapBytes());
+  const ExpertStoreStats afterReturn = store.stats();
+  if (afterReturn.liveBytes != initial.floorBytes || afterReturn.growUnitBytes != 0)
+    fail("returnBudget did not shrink back to floor");
+  for (uint32_t block = 0; block < 2; ++block) {
+    freshRows(backend, b, shape);
+    const std::vector<uint16_t> want = runWeights(backend, m.weights, b, step);
+    if (runWeights(backend, streamed[block], b, step) != want || !slotsHoldTheirExperts(m, streamed[block], b, step.plan))
+      fail("decode output mismatch after returnBudget");
+  }
+  printf("streamed deferred borrow/return (%llu -> %llu -> %llu KiB): %s\n",
+         (unsigned long long)(initial.liveBytes >> 10), (unsigned long long)(afterFull.liveBytes >> 10),
+         (unsigned long long)(afterReturn.liveBytes >> 10), failures ? "FAIL" : "ok");
+  return failures;
+}
+
 } // namespace
 
 int main(int argc, const char *argv[]) {
@@ -2024,7 +2090,8 @@ int main(int argc, const char *argv[]) {
                     streamedSkippedLoadAfterShrink(argv[1], shape, directory.path()) +
                     streamedChunkLimit(backend, shape, directory.path()) +
                     streamedSourceChanges(argv[1], shape, directory.path()) +
-                    streamedPackedCache(backend, shape, directory.path());
+                    streamedPackedCache(backend, shape, directory.path()) +
+                    streamedDeferredBorrowReturn(backend, shape, directory.path());
       }
       printf("%u experts, top %u, hidden %u, %u wide:\n", kFlashNextExperts.experts, kFlashNextExperts.expertsPerToken,
              kFlashNextExperts.hiddenSize, kFlashNextExperts.expertIntermediateSize);

@@ -180,6 +180,21 @@ std::array<uint64_t, prefillTensorCount> prefillTensorBytes(const RuntimeGeometr
   return result;
 }
 
+uint64_t prefillRopeBytes(const RuntimeGeometry &geometry,
+                          const ops::ExecutionPlans &operators) {
+  const auto sizes = prefillTensorBytes(geometry, operators);
+  uint64_t bytes = 0;
+  for (uint32_t index = 0; index < sizes.size(); ++index)
+    if (prefillRopeTensor(static_cast<PrefillTensor>(index)))
+      bytes = checkedAdd(bytes, alignUp(sizes[index]), "prefill rope arena");
+  return bytes;
+}
+
+uint64_t prefillReleasableBytes(const RuntimeGeometry &geometry,
+                                const ops::ExecutionPlans &operators) {
+  return prefillArenaBytes(geometry, operators) - prefillRopeBytes(geometry, operators);
+}
+
 uint64_t prefillArenaBytes(const RuntimeGeometry &geometry,
                           const ops::ExecutionPlans &operators) {
   const TargetArenaLayout targetLayout = targetArenaLayout(geometry.target, prefillTargetRows(geometry, operators));

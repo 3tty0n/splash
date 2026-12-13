@@ -30,6 +30,9 @@ public:
                  metal::MetalBuffer prefillTransient = {});
 
   [[nodiscard]] QwenTargetScratchBytes allocatedScratchBytes() const noexcept override;
+  [[nodiscard]] uint64_t releasablePrefillScratchBytes() const noexcept override;
+  void releasePrefillScratch() override;
+  void restorePrefillScratch() override;
   [[nodiscard]] std::vector<metal::MetalBuffer> addPrefill(metal::CommandGraph &graph,
                                                            std::span<const QwenTargetPrefillChunk> chunks,
                                                            const kv::PageStorage &kv, SpilledKvReads &spilled,

@@ -156,6 +156,9 @@ struct ExpertStoreOptions final {
   uint32_t cycleRows = 0;
   // Prefill group chunks paired with this store (0 = default kPrefillGroupChunks).
   uint32_t prefillGroupChunks = 0;
+  // Cap bytes backed by releasable external memory (e.g. PrefillArena) that
+  // stay inactive until borrowBudget() lends them and shrink back on returnBudget().
+  uint64_t deferredCapBytes = 0;
 };
 
 class ExpertStore final : public ops::MoeExpertStream, public WeightMemory {
@@ -182,6 +185,13 @@ public:
   // This store's configured cycle rows and prefill group chunks.
   [[nodiscard]] uint32_t storeCycleRows() const noexcept;
   [[nodiscard]] uint32_t prefillGroupChunks() const noexcept;
+  [[nodiscard]] uint64_t deferredCapBytes() const noexcept;
+  // Lends up to `bytes` of externally released Metal memory (e.g. PrefillArena)
+  // to this store's active cap and grows elastic chunks immediately (zero-sum).
+  void borrowBudget(uint64_t bytes);
+  // Returns `bytes` of borrowed budget, shrinking elastic chunks above the
+  // lowered active cap before the lender restores its Metal memory.
+  void returnBudget(uint64_t bytes);
 
   // Block `block`'s routed segments (the format and size of its size's
   // slots), chunks and slot table, which `weights` reads them through, and,

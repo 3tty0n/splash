@@ -107,7 +107,8 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
                                    .floorShare = options.expertFloorShare,
                                    .readers = options.readers,
                                    .cycleRows = options.expertCycleRows,
-                                   .prefillGroupChunks = options.prefillGroupChunks};
+                                   .prefillGroupChunks = options.prefillGroupChunks,
+                                   .deferredCapBytes = options.expertDeferredCapBytes};
   return std::visit(
       [&](const auto &layout) -> TargetWeights {
         const std::filesystem::path directory = root / "target";

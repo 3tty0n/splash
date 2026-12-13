@@ -73,6 +73,9 @@ struct StreamedMemoryInputs final {
   // elastically grow into >256K spill headroom until a >256K request actually
   // needs it (shrinking back to the 512K/1M-safe floor in ~1 ms).
   bool compactSpillSharing = false;
+  // Releasable PrefillArena bytes that decode steps temporarily lend to the
+  // expert store's elastic cap (zero-sum swap with PrefillArena::release()).
+  uint64_t elasticPrefillShareBytes = 0;
 };
 
 // The stores the plan streams the parts through, zero for a part that loads
@@ -86,6 +89,7 @@ struct StreamedMemoryInputs final {
 struct StreamedMemoryPlan final {
   uint64_t expertBytes = 0;
   uint64_t expertFloorBytes = 0;
+  uint64_t expertDeferredCapBytes = 0;
   double expertFloorShare = model::kExpertFloorShare;
   uint64_t tableBytes = 0;
   // The room an automatic experts' store that streams leaves cached states

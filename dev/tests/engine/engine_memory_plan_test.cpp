@@ -1561,6 +1561,26 @@ void testCompactSpillSharingReclaimsAllowanceAndElasticHeadroom() {
           "compactSpillSharing did not add elastic expert cap for >256K spill headroom");
 }
 
+void testElasticPrefillShareExtendsDeferredCap() {
+  StreamedMemoryInputs base = kFlashNext.inputs(kM6);
+  base.windowTokens = 1'048'576;
+  base.requestedContextTokens = 1'048'576;
+  base.activeLimitBytes = 16 * kGiB;
+  base.compactSpillSharing = true;
+  const StreamedMemoryPlan withoutPrefillShare = requirePlan(base);
+  StreamedMemoryInputs withPrefill = base;
+  withPrefill.elasticPrefillShareBytes = 460 * kMiB;
+  const StreamedMemoryPlan shared = requirePlan(withPrefill);
+  require(shared.expertFloorBytes == withoutPrefillShare.expertFloorBytes,
+          "elasticPrefillShareBytes must preserve the prefill-safe expert floor");
+  require(shared.expertDeferredCapBytes == 460 * kMiB,
+          "elasticPrefillShareBytes did not record deferredCapBytes");
+  require(shared.expertBytes == withoutPrefillShare.expertBytes + shared.expertDeferredCapBytes,
+          "elasticPrefillShareBytes did not extend expert cap by deferredCapBytes");
+  require(shared.expertFloorShare < withoutPrefillShare.expertFloorShare,
+          "elasticPrefillShareBytes did not adjust expertFloorShare");
+}
+
 int main() {
   try {
     testUnifiedElasticBudget();
@@ -1608,6 +1628,7 @@ int main() {
     testDeviceValidationNamesTheThreadgroupWidth();
     testDeviceValidationMessageNamesWhatTheMacHas();
     testCompactSpillSharingReclaimsAllowanceAndElasticHeadroom();
+    testElasticPrefillShareExtendsDeferredCap();
     std::cout << "elastic memory plan tests passed\n";
     return EXIT_SUCCESS;
   } catch (const std::exception &error) {

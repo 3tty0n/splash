@@ -559,6 +559,13 @@ constexpr uint32_t prefillTensorCount =
   }
 }
 
+// RoPE inverse-frequency tables (~32 KiB) are also read during decode, so they
+// live in a tiny permanent buffer outside the releasable prefill arena base.
+[[nodiscard]] constexpr bool prefillRopeTensor(PrefillTensor tensor) noexcept {
+  return tensor == PrefillTensor::TargetInverseFrequencies ||
+         tensor == PrefillTensor::DraftInverseFrequencies;
+}
+
 // The target step tensors' shape of a runtime's prompt commands: its
 // prefill group's chunks of kPrefillRows rows.
 [[nodiscard]] TargetRows prefillTargetRows(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators);
@@ -567,8 +574,12 @@ constexpr uint32_t prefillTensorCount =
 [[nodiscard]] std::array<uint64_t, prefillTensorCount>
 prefillTensorBytes(const RuntimeGeometry &geometry,
                    const ops::ExecutionPlans &operators);
+[[nodiscard]] uint64_t prefillRopeBytes(const RuntimeGeometry &geometry,
+                                        const ops::ExecutionPlans &operators);
 [[nodiscard]] uint64_t prefillArenaBytes(const RuntimeGeometry &geometry,
                                          const ops::ExecutionPlans &operators);
+[[nodiscard]] uint64_t prefillReleasableBytes(const RuntimeGeometry &geometry,
+                                              const ops::ExecutionPlans &operators);
 // The arena's and the target's own prefill scratch (qwenTargetScratchBytes).
 [[nodiscard]] uint64_t plannedPrefillBytes(const RuntimeGeometry &geometry,
                                            const ops::ExecutionPlans &operators);
@@ -580,8 +591,13 @@ class PrefillArena final {
 public:
   PrefillArena(metal::MetalBackend &backend, const RuntimeGeometry &geometry,
                 const ops::ExecutionPlans &operators)
-      : bytes_(prefillArenaBytes(geometry, operators)), chunks_(geometry.prefillChunks),
-        base_(backend.allocateBuffer(bytes_, metal::BufferStorage::Shared, "qwen-shared-prefill")),
+      : bytes_(prefillArenaBytes(geometry, operators)),
+        ropeBytes_(prefillRopeBytes(geometry, operators)),
+        baseBytes_(bytes_ - ropeBytes_),
+        chunks_(geometry.prefillChunks),
+        ropeBase_(ropeBytes_ ? backend.allocateBuffer(ropeBytes_, metal::BufferStorage::Shared, "qwen-prefill-rope")
+                             : metal::MetalBuffer{}),
+        base_(backend.allocateBuffer(baseBytes_, metal::BufferStorage::Shared, "qwen-shared-prefill")),
         target_(backend, base_, 0, geometry.target, prefillTargetRows(geometry, operators)) {
     const auto sizes = prefillTensorBytes(geometry, operators);
     const TargetArenaLayout targetLayout = targetArenaLayout(geometry.target, target_.shape());
@@ -596,17 +612,24 @@ public:
     uint64_t cursor = std::max({targetLayout.bytes, draftCursor, scratchEnd});
     if (cursor > targetLayout.carried)
       transientRegion_ = backend.view(base_, targetLayout.carried, cursor - targetLayout.carried);
+    uint64_t ropeCursor = 0;
     for (uint32_t index = 0; index < sizes.size(); ++index) {
-      if (prefillDraftContextTensor(static_cast<PrefillTensor>(index))) continue;
+      const PrefillTensor tensor = static_cast<PrefillTensor>(index);
+      if (prefillDraftContextTensor(tensor)) continue;
+      if (prefillRopeTensor(tensor)) {
+        if (sizes[index]) tensors_[index] = backend.view(ropeBase_, ropeCursor, sizes[index]);
+        ropeCursor += alignUp(sizes[index]);
+        continue;
+      }
       if (sizes[index]) {
         tensors_[index] = backend.view(base_, cursor, sizes[index]);
-        if (chunks_ > 1 && prefillGroupTensor(static_cast<PrefillTensor>(index)))
+        if (chunks_ > 1 && prefillGroupTensor(tensor))
           chunkViews_[index] = TargetArena::groupViews(backend, base_, cursor, sizes[index], chunks_);
       }
       cursor += alignUp(sizes[index]);
     }
     if (chunks_ > 1) groupCell_ = groupCellBuffers(backend, get(PrefillTensor::GroupCell), geometry.target.stateLayout);
-    if (cursor != bytes_)
+    if (ropeCursor != ropeBytes_ || cursor != baseBytes_)
       throw std::logic_error("prefill arena mismatch");
     // A target without RoPE has no table of its pairs; its draft's rotates.
     auto *target = static_cast<float *>(
@@ -655,10 +678,29 @@ public:
   }
   [[nodiscard]] const TargetArena &target() const noexcept { return target_; }
   [[nodiscard]] uint64_t bytes() const noexcept { return bytes_; }
+  [[nodiscard]] uint64_t releasableBytes() const noexcept { return baseBytes_; }
+  [[nodiscard]] uint64_t liveBytes() const noexcept { return released_ ? ropeBytes_ : bytes_; }
+  [[nodiscard]] bool released() const noexcept { return released_; }
+  void release(metal::MetalBackend &backend) {
+    if (released_) return;
+    backend.releaseMemory(base_);
+    released_ = true;
+  }
+  void restore(metal::MetalBackend &backend) {
+    if (!released_) return;
+    backend.restoreMemory(base_);
+    if (const metal::MetalBuffer counters = get(PrefillTensor::LinearCounters))
+      std::memset(counters.contents(), 0, counters.sizeBytes());
+    released_ = false;
+  }
 
 private:
   uint64_t bytes_ = 0;
+  uint64_t ropeBytes_ = 0;
+  uint64_t baseBytes_ = 0;
   uint32_t chunks_ = 1;
+  bool released_ = false;
+  metal::MetalBuffer ropeBase_;
   metal::MetalBuffer base_;
   TargetArena target_;
   metal::MetalBuffer transientRegion_;
