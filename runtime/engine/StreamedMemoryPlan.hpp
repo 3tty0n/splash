@@ -67,6 +67,12 @@ struct StreamedMemoryInputs final {
   // The runtime's lanes, whose floors the hot block cache holds at most and
   // whose states the SSD cache's room holds beside active KV.
   uint32_t lanes = model::ExecutionLimits::defaultLanes;
+  // On compact tight-host streaming plans, count the dynamic KV capacity
+  // already reserved inside spill.floorBytes toward the 64K resident allowance
+  // (avoiding ~786 MiB double-counting on int8 KV) and let the expert store
+  // elastically grow into >256K spill headroom until a >256K request actually
+  // needs it (shrinking back to the 512K/1M-safe floor in ~1 ms).
+  bool shareSpillHeadroom = false;
 };
 
 // The stores the plan streams the parts through, zero for a part that loads
